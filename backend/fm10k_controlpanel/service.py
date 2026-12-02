@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -13,6 +14,7 @@ from concurrent.futures import Future
 from pathlib import Path
 
 from .board import HardwareError, RollbackError, bandwidth, changed_groups, lut_points
+from .eye import ACTIVE as EYE_ACTIVE
 from .models import CommitRequest, Proposal, SwitchConfiguration, PHYSICAL
 from .port_modes import configuration_changes, group_changes
 from .optics import diagnostic_shell, PhyModeChanged, PHY_REFRESH_SECONDS, PHY_STALE_SECONDS, power_for_epl
@@ -98,10 +100,17 @@ class PanelService:
         self.audit_lock = threading.Lock()
         self.audit_error = None
         self.drafts = {}
+        self.draft_deadlines = {}
         self.jobs = {}
         self.confirmation_deadlines = {}
         self.busy_job = None
         self.cache = {"ports": [], "sensors": {"quality": "pending", "temperatures": [], "fan": {}}, "optics": []}
+        self._ports_mono = None
+        self._sensors_mono = None
+        self._sensors_wall = None
+        self._optics_mono = None
+        self._optics_wall = None
+        self._optics_phy_mono = {}
         self.last_error = None
         self.stop_event = threading.Event()
         self.monitor = None
@@ -136,13 +145,18 @@ class PanelService:
                 self.cache["control_available"] = True
             self._observe_optics_revision(snapshot["revision"])
             ports = self.backend.ports()
+            ports_mono = self.monotonic()
             sensors = None
             optics = None
+            sensors_mono = None
+            sensors_wall = None
             now = self.clock()
             sensor_tick = self.monotonic()
             if sensor_tick - self.last_sensor_sample >= 5 or not self.last_sensor_sample:
                 sensors = self.backend.sensors()
                 optics = self.backend.optics()
+                sensors_mono = self.monotonic()
+                sensors_wall = self.clock()
                 self.last_sensor_sample = sensor_tick
             if hasattr(self.backend, "sample_roce") and sensor_tick - self.last_roce_sample >= 10:
                 self.last_roce_sample = sensor_tick
@@ -151,11 +165,17 @@ class PanelService:
             with self.lock:
                 self.cache["ports"] = ports
                 self.cache["sampled_at"] = now
+                self._ports_mono = ports_mono
                 if sensors is not None:
                     self.cache["sensors"] = sensors
+                    self._sensors_mono = sensors_mono
+                    self._sensors_wall = sensors_wall
                     self.history.append({"time": sensors.get("sampled_at", now), "temperatures": sensors.get("temperatures", []), "fan": sensors.get("fan", {})})
                     self.history = self.history[-17280:]
-                if optics is not None: self.cache["optics"] = optics
+                if optics is not None:
+                    self.cache["optics"] = optics
+                    self._optics_mono = sensors_mono
+                    self._optics_wall = sensors_wall
                 self.last_error = None
                 pending = snapshot.get("pending") or {}
                 pending_id = pending.get("job_id")
@@ -192,7 +212,13 @@ class PanelService:
                 path = self.directory / "audit.jsonl"
                 if path.exists() and path.stat().st_size > 2_000_000:
                     path.replace(path.with_suffix(".previous.jsonl"))
-                with path.open("a", encoding="utf-8") as stream:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    os.close(fd)
+                    raise
+                with os.fdopen(fd, "a", encoding="utf-8") as stream:
                     stream.write(json.dumps({"time": self.clock(), "event": event, **details}, ensure_ascii=False) + "\n")
                 self.audit_error = None
             except OSError as error:
@@ -207,6 +233,7 @@ class PanelService:
                 self._optics_revision = revision
                 self._optics_cache.clear()
                 self._optics_due.clear()
+                self._optics_phy_mono.clear()
 
     def _read_config(self):
         snapshot = self.backend.snapshot()
@@ -239,6 +266,12 @@ class PanelService:
         except Exception:
             pass  # _sample records the error and marks cached data stale.
 
+    def _draft_active(self, draft_id, draft, now_mono):
+        deadline = self.draft_deadlines.get(draft_id)
+        if deadline is not None:
+            return deadline > now_mono
+        return draft["expires_at"] > self.clock()
+
     def preview(self, proposal: Proposal):
         current = self.scheduler.call(self.backend.snapshot)
         if proposal.expected_revision != current["revision"]:
@@ -264,9 +297,12 @@ class PanelService:
         if hasattr(self.backend, "validate"):
             self.scheduler.call(lambda: self.backend.validate(proposal.configuration))
         with self.lock:
-            self.drafts = {key: value for key, value in self.drafts.items() if value["expires_at"] > self.clock()}
+            now_mono = self.monotonic()
+            self.drafts = {key: value for key, value in self.drafts.items() if self._draft_active(key, value, now_mono)}
+            self.draft_deadlines = {key: value for key, value in self.draft_deadlines.items() if key in self.drafts}
             if len(self.drafts) >= 64: raise PanelError("草稿过多，请稍后重试", 429)
             self.drafts[draft["id"]] = copy.deepcopy(draft)
+            self.draft_deadlines[draft["id"]] = now_mono + 600
         return draft
 
     def _new_job(self, kind, actor):
@@ -283,25 +319,39 @@ class PanelService:
     def commit(self, request: CommitRequest, actor):
         with self.lock:
             draft = self.drafts.get(request.draft_id)
-            if not draft or draft["expires_at"] <= self.clock(): raise PanelError("预览已过期，请重新预览")
+            if not draft or not self._draft_active(request.draft_id, draft, self.monotonic()):
+                raise PanelError("预览已过期，请重新预览")
             if self.busy_job: raise PanelError("已有配置正在提交，请等待结果")
             if draft["requires_bandwidth_ack"] and not request.accept_bandwidth_warning:
                 raise PanelError("此模式包含内部端口后的预算超过 600G，请确认预算提示", code="bandwidth_ack_required")
+        if hasattr(self.backend, "eye_read"):
+            try:
+                eye = self.scheduler.call(lambda: self.backend.eye_read(None, 0), timeout=10)
+            except HardwareError:
+                eye = {}
+            if eye.get("state") in EYE_ACTIVE:
+                raise PanelError("眼图采集正在进行，请先等待完成或取消眼图采集后再提交配置", code="eye_scan_active")
+        with self.lock:
+            draft = self.drafts.get(request.draft_id)
+            if not draft or not self._draft_active(request.draft_id, draft, self.monotonic()):
+                raise PanelError("预览已过期，请重新预览")
+            if self.busy_job: raise PanelError("已有配置正在提交，请等待结果")
             job = self._new_job("configuration", actor)
             self.busy_job = job["id"]
+            snapshot = copy.deepcopy(job)
 
         def work():
             with self.lock: job.update(state="running", message="应用配置并核对硬件", updated=self.clock())
             try:
                 target = SwitchConfiguration.model_validate(draft["configuration"])
-                snapshot = self.backend.apply(target, draft["expected_revision"], job["id"], request.confirm_timeout)
-                pending = snapshot.get("pending")
+                snapshot_result = self.backend.apply(target, draft["expected_revision"], job["id"], request.confirm_timeout)
+                pending = snapshot_result.get("pending")
                 with self.lock:
                     self._observe_confirmation_timer(job["id"], pending or {}, self.monotonic())
-                    job.update(state="awaiting_confirmation" if pending else "done", revision=snapshot["revision"],
+                    job.update(state="awaiting_confirmation" if pending else "done", revision=snapshot_result["revision"],
                                deadline=pending.get("deadline") if pending else None,
                                message="已生效，请在倒计时结束前确认" if pending else "配置已应用", updated=self.clock())
-                self.audit("configuration_applied", job_id=job["id"], actor=actor, revision=snapshot["revision"], affected_epls=draft["affected_epls"])
+                self.audit("configuration_applied", job_id=job["id"], actor=actor, revision=snapshot_result["revision"], affected_epls=draft["affected_epls"])
                 self._refresh_after_write()
             except Exception as error:
                 with self.lock: job.update(state="failed", error=str(error), message="配置应用失败", rollback_failed=isinstance(error, RollbackError), updated=self.clock())
@@ -310,13 +360,14 @@ class PanelService:
                 with self.lock:
                     self.busy_job = None
                     self.drafts.pop(request.draft_id, None)
+                    self.draft_deadlines.pop(request.draft_id, None)
         try: self.scheduler.submit(work)
         except Exception:
             with self.lock:
                 self.busy_job = None
                 job.update(state="failed", message="操作队列已满")
             raise
-        return self.job(job["id"])
+        return snapshot
 
     def _observe_confirmation_timer(self, job_id, pending, received):
         remaining = pending.get("remaining_seconds")
@@ -342,6 +393,8 @@ class PanelService:
             job = self._new_job("control_recovery", actor)
             self.busy_job = job["id"]
             self.drafts.clear()
+            self.draft_deadlines.clear()
+            snapshot = copy.deepcopy(job)
 
         def work():
             with self.lock:
@@ -366,7 +419,7 @@ class PanelService:
                 self.busy_job = None
                 job.update(state="failed", message="恢复操作未入队")
             raise
-        return copy.deepcopy(job)
+        return snapshot
 
     def finish(self, job_id, action, actor):
         def work():
@@ -381,10 +434,23 @@ class PanelService:
             self.audit(action, job_id=job_id, actor=actor)
             self._refresh_after_write()
             return result
-        return self.scheduler.call(work)
+        return self.scheduler.call(work, timeout=125)
+
+    def clear_bpdu_guard(self, port: int, actor: str):
+        if type(port) is not int or not 1 <= port <= 24:
+            raise PanelError("端口必须在 1–24 范围内", 422, "invalid_port")
+        def clear():
+            if not hasattr(self.backend, "clear_bpdu_guard"):
+                raise PanelError("当前后端不支持解除 BPDU 保护", 409, "unsupported")
+            result = self.backend.clear_bpdu_guard(port)
+            self.audit("bpdu_guard_cleared", actor=actor, port=port)
+            return result
+        return self.scheduler.call(clear)
 
     def operation(self, kind, function, actor):
-        job = self._new_job(kind, actor)
+        with self.lock:
+            job = self._new_job(kind, actor)
+            snapshot = copy.deepcopy(job)
         def work():
             with self.lock: job.update(state="running", updated=self.clock())
             try:
@@ -401,47 +467,66 @@ class PanelService:
             with self.lock:
                 job.update(state="failed", error=str(error), message="操作未入队", updated=self.clock())
             raise
-        return copy.deepcopy(job)
+        return snapshot
 
     def telemetry(self):
         with self.lock:
             result = copy.deepcopy({**self.cache, "mode": self.mode, "error": self.last_error,
                                     "audit_error": self.audit_error,
                                     "queue_depth": self.scheduler.queue.qsize(), "hardware_verified": False})
+            ports_mono = self._ports_mono
+            sensors_mono, sensors_wall = self._sensors_mono, self._sensors_wall
+            optics_mono, optics_wall = self._optics_mono, self._optics_wall
         now = self.clock()
+        now_mono = self.monotonic()
+
+        def fresh(item_ts, sample_mono, sample_wall, limit, *, use_item_delta=True):
+            if sample_mono is not None:
+                elapsed = now_mono - sample_mono
+                if not 0 <= elapsed <= limit:
+                    return False
+                if not use_item_delta or item_ts is None or sample_wall is None:
+                    return True
+                delta = sample_wall - item_ts
+                return -1.0 <= delta <= limit - elapsed
+            return item_ts is not None and 0 <= now - item_ts <= limit
+
         result.update(server_time=now, port_sample_interval_seconds=PORT_SAMPLE_INTERVAL_SECONDS,
                       port_stale_after_seconds=PORT_STALE_AFTER_SECONDS)
         for port in result["ports"]:
-            if not 0 <= now - port.get("sampled_at", 0) <= PORT_STALE_AFTER_SECONDS:
+            if not fresh(port.get("sampled_at", 0), ports_mono, None, PORT_STALE_AFTER_SECONDS, use_item_delta=False):
                 port["quality"] = "stale"
         sensor = result["sensors"]
-        if sensor.get("sampled_at") and not 0 <= now - sensor["sampled_at"] <= 15:
+        if sensor.get("sampled_at") and not fresh(sensor["sampled_at"], sensors_mono, sensors_wall, 15):
             sensor["quality"] = "stale"
         for measurement in sensor.get("temperatures", []):
             sampled_at = measurement.get("sampled_at", sensor.get("sampled_at"))
-            if sampled_at and not 0 <= now - sampled_at <= 15:
+            if sampled_at and not fresh(sampled_at, sensors_mono, sensors_wall, 15):
                 measurement["quality"] = "stale"
         for module in result.get("optics", []):
             power_at = module.get("rx_power_sampled_at")
-            if power_at and not 0 <= now - power_at <= 15 and module.get("rx_power_quality") == "valid":
+            if power_at and not fresh(power_at, optics_mono, optics_wall, 15) and module.get("rx_power_quality") == "valid":
                 module["rx_power_quality"] = "stale"
-            if module.get("sampled_at") and not 0 <= now - module["sampled_at"] <= 15:
+            if module.get("sampled_at") and not fresh(module["sampled_at"], optics_mono, optics_wall, 15):
                 module["quality"] = "stale"
         fan = sensor.get("fan", {})
-        if fan.get("sampled_at") and not 0 <= now - fan["sampled_at"] <= 15:
+        if fan.get("sampled_at") and not fresh(fan["sampled_at"], sensors_mono, sensors_wall, 15):
             fan["quality"] = "stale"
-        if fan.get("pwm_sampled_at") and not 0 <= now - fan["pwm_sampled_at"] <= 15:
+        if fan.get("pwm_sampled_at") and not fresh(fan["pwm_sampled_at"], sensors_mono, sensors_wall, 15):
             fan["pwm_quality"] = "stale"
         return result
 
     def _collect_optics(self, epl):
         result = diagnostic_shell(epl)
+        phy_mono = None
         try:
             snapshot = self._read_config()
             configuration = SwitchConfiguration.model_validate(snapshot["configuration"])
             group = next(group for group in configuration.groups if group.epl == epl)
             result = diagnostic_shell(epl, group.mode, configuration.profile, snapshot["revision"])
             result["phy"] = self.backend.optical_diagnostics(group)
+            if result["phy"].get("sampled_at") is not None:
+                phy_mono = self.monotonic()
         except PhyModeChanged as error:
             result["phy"].update(reason="mode_changed", error=str(error))
         except Exception as error:
@@ -450,12 +535,17 @@ class PanelService:
                 if previous and previous.get("revision") == self._optics_revision and previous["phy"].get("lanes"):
                     result = copy.deepcopy(previous)
                     result["phy"]["quality"] = "stale"
+                    phy_mono = self._optics_phy_mono.get(epl)
                 else:
                     result["phy"]["quality"] = "unavailable"
             result["phy"]["error"] = str(error)
         finally:
             with self.lock:
                 self._optics_cache[epl] = result
+                if phy_mono is not None:
+                    self._optics_phy_mono[epl] = phy_mono
+                else:
+                    self._optics_phy_mono.pop(epl, None)
                 self._optics_due[epl] = self.monotonic() + PHY_REFRESH_SECONDS
                 self._optics_inflight.discard(epl)
 
@@ -477,14 +567,17 @@ class PanelService:
                     self._optics_cache[epl] = cached
                     self._optics_due[epl] = self.monotonic() + PHY_REFRESH_SECONDS
             result = copy.deepcopy(self._optics_cache.get(epl) or diagnostic_shell(epl))
+            phy_mono = self._optics_phy_mono.get(epl)
             result.update(port=port, refreshing=epl in self._optics_inflight, server_time=self.clock())
             module = next((m for m in self.cache.get("optics", []) if m.get("mpo") == PHYSICAL[epl]["mpo"]), None)
             result["power"] = power_for_epl(module, epl, result["server_time"])
             result["capabilities"]["rx_power"] = "cxp_average" if result["power"]["channels"] else result["power"]["quality"]
             result["capabilities"]["tx_power"] = result["power"]["tx_quality"]
         sampled = result["phy"].get("sampled_at")
-        if sampled is not None and not 0 <= result["server_time"] - sampled <= PHY_STALE_SECONDS and result["phy"]["quality"] in {"valid", "partial", "simulated"}:
-            result["phy"]["quality"] = "stale"
+        if sampled is not None and result["phy"]["quality"] in {"valid", "partial", "simulated"}:
+            phy_fresh = (0 <= self.monotonic() - phy_mono <= PHY_STALE_SECONDS) if phy_mono is not None else (0 <= result["server_time"] - sampled <= PHY_STALE_SECONDS)
+            if not phy_fresh:
+                result["phy"]["quality"] = "stale"
         return result
 
     def start_eye(self, port, request, actor):

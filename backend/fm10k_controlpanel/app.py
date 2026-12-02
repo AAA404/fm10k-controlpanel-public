@@ -95,6 +95,10 @@ def create_app(*, state_dir: Path | None = None, backend=None, secure_cookie: bo
     async def update_error(request, error):
         return JSONResponse({"detail": str(error), "code": "update_error"}, status_code=error.status)
 
+    @app.exception_handler(TimeoutError)
+    async def timeout_error(request, error):
+        return JSONResponse({"detail": "后端操作超时，请稍后刷新状态核对结果", "code": "timeout"}, status_code=504)
+
     @app.exception_handler(ValidationError)
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
@@ -284,8 +288,22 @@ def create_app(*, state_dir: Path | None = None, backend=None, secure_cookie: bo
         def read():
             data = backend.operational(feature)
             # The browser may have a different wall clock from the switch.
-            return {"mode": backend.mode, "data": data, "server_time": service.clock()}
+            response = {"mode": backend.mode, "data": data, "server_time": service.clock()}
+            if feature == "igmp":
+                stats = getattr(backend, "last_igmp_stats", None)
+                if stats is not None:
+                    response["stats"] = stats
+            return response
         return service.scheduler.call(read)
+
+    @app.post("/api/v1/operational/rstp/clear-bpdu-guard")
+    def clear_bpdu_guard(body: dict, user=Depends(writable)):
+        if set(body) != {"port"}:
+            raise HTTPException(422, "请求参数必须且只能包含 port")
+        port = body.get("port")
+        if type(port) is not int or not 1 <= port <= 24:
+            raise HTTPException(422, "无效端口，范围必须为 1–24")
+        return service.clear_bpdu_guard(port, user["username"])
 
     @app.post("/api/v1/fdb/clear", status_code=202)
     def clear_fdb(body: dict, user=Depends(writable)):
@@ -321,17 +339,33 @@ def create_app(*, state_dir: Path | None = None, backend=None, secure_cookie: bo
             if service.busy_job or configuration.get("pending") or any(
                     job["state"] in {"queued", "running", "awaiting_confirmation"} for job in service.jobs.values()):
                 raise PanelError("请先完成正在进行的配置、诊断或确认操作")
-            result = update_client.request("install", body)
-            service.audit("release_update_requested", actor=user["username"], version=body["version"],
-                          manifest_sha256=body["manifest_sha256"])
-            return result
+        result = update_client.request("install", body)
+        service.audit("release_update_requested", actor=user["username"], version=body["version"],
+                      manifest_sha256=body["manifest_sha256"])
+        return result
 
     @app.get("/api/v1/logs")
     def logs(user=Depends(session)):
         path = directory / "audit.jsonl"
         with service.audit_lock:
-            lines = path.read_text(encoding="utf-8").splitlines()[-200:] if path.exists() else []
-        return {"entries": [json.loads(line) for line in reversed(lines)]}
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:] if path.exists() else []
+        entries, malformed = [], 0
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                malformed += 1
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+            else:
+                malformed += 1
+        result = {"entries": entries}
+        if malformed:
+            result["malformed_lines"] = malformed
+        return result
 
     @app.get("/api/v1/system")
     def system(user=Depends(session)):

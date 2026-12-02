@@ -576,11 +576,13 @@ int fm10k_eye_preempt(int sw) {
     if (scan.restore_failed) return -1;
     if (!fm10k_eye_active(&scan)) return 0;
     fm10k_eye_cancel(&scan,"configuration_changed");
-    /* Drain the current bounded column before touching port configuration. */
+    /* Drain the current bounded column (up to 15 s) plus temporary master
+     * firmware restoration before touching port configuration. */
     uint64_t begin=eye_now(NULL);
-    for (unsigned tries=0; tries<1000 && fm10k_eye_active(&scan); ++tries) {
+    for (unsigned tries=0; tries<22000 && fm10k_eye_active(&scan); ++tries) {
         fm10k_eye_poll(sw);
-        if (eye_now(NULL)-begin>1000) break;
+        uint64_t now=eye_now(NULL);
+        if (now>=begin && now-begin>20000) break;
         if (fm10k_eye_active(&scan)) usleep(1000);
     }
     return fm10k_eye_active(&scan) || scan.restore_failed ? -1 : 0;
@@ -594,7 +596,8 @@ int fm10k_eye_shutdown(int sw) {
     uint64_t begin=eye_now(NULL);
     for(unsigned n=0;n<22000 && fm10k_eye_active(&scan);++n) {
         fm10k_eye_poll(sw);
-        if(eye_now(NULL)-begin>20000) break;
+        uint64_t now=eye_now(NULL);
+        if(now>=begin && now-begin>20000) break;
         if(fm10k_eye_active(&scan)) usleep(1000);
     }
     return fm10k_eye_active(&scan) || scan.restore_failed ? -1 : 0;

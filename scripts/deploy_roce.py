@@ -96,7 +96,7 @@ def main():
         if flow is None or flow.get("roce-buffer-status") != "0":
             raise SystemExit("existing mixed-buffer layout is not ready")
     eye = backend.eye_read()
-    if eye.get("state") in ("running", "queued", "cancelling", "restoring"):
+    if eye.get("state") in ("preparing", "running", "queued", "cancelling", "reading", "restoring"):
         raise SystemExit("finish the eye scan before deployment")
     backend.close()
     binaries = [p for p in (SOURCE / "vendor/netlab/build").iterdir()

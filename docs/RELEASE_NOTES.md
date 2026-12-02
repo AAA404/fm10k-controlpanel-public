@@ -1,6 +1,45 @@
 # 更新说明
 
-当前源码版本：`0.2.4`，以仓库根目录的 `VERSION` 为准。
+当前源码版本：`0.2.5`，以仓库根目录的 `VERSION` 为准。
+
+## v0.2.5 PFC 无损缓冲、控制面可靠性与运维加固
+
+### PFC / QoS / 无损缓冲修复
+
+- 修复 `FM_MTU_LIST`（`FM10000_MTU_TABLE[0..7]`）在启动后停留在 IES 4.3.2 默认 `16383 B` 导致无损共享水位线被压缩的问题：在启动初始化、端口 MTU 变更、`L2_PLAN` 应用/回滚及 TC/PFC 启用路径按实际用户口最大帧长同步 `FM_MTU_LIST`（`hal_qos_sync_mtu_table()`），在 1518 B MTU 下释放 434.8 KiB 无损缓冲余量；同步扩展 `buffer_budget()` 与实机 SMP1 共享水位（`operational_shared_pause_on_bytes` / `operational_shared_pause_off_bytes`）读回，并在端口模式、速率、MTU 变更及强制重同步时联动重算自动暂停水位。
+- `l2_hw_qos_pfc_mismatch()` 补检 `pc3-smp` 与 `rx-class-mask-hardware`（兼容 PFC watchdog 恢复租约期间的暂存掩码），防止硬件实际队列映射或 RX 暂停掩码漂移被漏报。
+- DSCP 信任模式（`HAL_QOS_TRUST_DSCP`）在物理口与聚合口路径移除 `FM_PORT_SWPRI_VPRI1` 优先级来源，避免非 IP 帧经 PCP 泄漏进无损 TC3 或 CNP TC7 队列；同步修正 `preflight()` 在 DSCP 模式下的信任配置建议。
+- 规避 IES 4.3.2 `FM_QOS_SHARED_PAUSE_ENABLE` 在逻辑口与物理口编号不一致时按逻辑口移位读回的缺陷，`qos_shared_pause_enable_get()` 改为按物理口直读 `CM_SHARED_SMP_PAUSE_CFG`。
+- `l2_validate.c` 禁止在 LAG 物理成员上配置 PFC，并将单口 PFC 约束为全关（`0`）或受支持的 TC3/SMP1（`rx=8 tx=8 lossless=2 shared=2`）合法掩码组合。
+- 前端 RoCE 诊断表补齐 802.3x Pause 收/发计数、发送暂停 SMP 掩码、`PC3 → SMP` 及硬件 RX 暂停掩码列，并提示普通 802.3x Pause 对 TC3 及 watchdog 计时的影响；`RoceSettings.vue` 的 `addVlan()` 增加 PVID 冲突防护（已将该 VLAN 设为 PVID 的端口保持 Untagged 并提示，不重复加入 Tagged）；配置预览补全 PFC watchdog 嵌套字段中文标签。
+
+### 二层协议与控制面可靠性
+
+- `switchd` 完善 STP 入口准入（`hal_rpc_admit()`）与 bind 后快照缓存保护：协议运行时、L2 计划应用/回滚等被拒绝的 RPC 不再误清空有效的 STP 快照缓存。
+- 新增 Web RSTP 运行态面板（展示桥 ID、根桥、根端口与路径开销、逐端口角色/转发状态/BPDU 计数与阻断原因）及 `POST /api/v1/operational/rstp/clear-bpdu-guard` 解除入口；`mgmtd` 路由白名单与 `stpd` 严校验请求负载并在存在协议层阻塞时不误放行转发。
+- 按 IEEE 802.1w 32-bit 标准更新 `platform_config.py` 与 `stpd` 端口、合口及聚合默认路径开销；在配置模型层禁止为 LAG 物理成员单独配置 RSTP 边缘端口、BPDU 保护、路径开销或端口优先级，避免参数静默丢失。
+- 修复 IGMP Snooping 与 LAG 组合的校验及编译冲突（拒绝将 LAG 成员配置为 IGMP 路由器口、fast-leave 口或静态组播成员，`netlab_codec.py` 编译时跳过 LAG 成员）；`l2d` 新增 `igmpv3-ignored` 计数与首次告警日志，并在 API 与 Web IGMP 面板展示协议报文统计及 IGMPv3 忽略提示。
+- 补齐端口出方向限速（`egress_kbps`）与入方向一致的硬件下限校验（`0` 关闭或 `>= 22000 kbps`）与前端提示，并统一板卡内部调度预留计算接口（`internal_reserved_gbps()`）。
+
+### 系统运维、OTA 与稳定性加固
+
+- `mgmtd-audit.log` 排除高频只读查询（成功的 `MGMTD_ACCESS_VIEW` 请求），以 `O_NOFOLLOW` 和 `0600` 权限打开并内置 5 MiB 自动轮转（`.1`）；OTA 检查点备份排除 `mgmtd-audit.log*`、`*.log` 与 `initial-admin.json`，防止日志膨胀拖慢回滚或将初始明文凭据带入快照。
+- 首次安装生成的 nginx drop-in 补齐 `StartLimitIntervalSec=0`、`Restart=on-failure`、`RestartSec=5s`，应对管理接口地址延迟就绪；`time_helper.py` 写配置前自动创建父目录。
+- OTA 与部署门禁加固：眼图活跃态门禁补齐 `preparing` 与 `reading` 状态（同步保护配置提交、OTA 升级与 RoCE 部署）；`fm10k-update-worker.service` 调整为 `After=local-fs.target` 且 `Before=fm10k-switch.target fm10k-switchd.service fm10k-panel.service`，确保断电中断后先恢复检查点再拉起交换服务；GitHub 检查更新收敛至 26 秒总超时预算并优化退避，避免触及上层超时且不在请求结束前误清状态；worker 启动失败自动解除维护锁，异常早退清理临时 `.stage-*`/`.rollback-*` 目录，并通过 `prune_artifacts()` 按有效 `rollback.deb` 保留最新可用回滚检查点并回收旧暂存与下载目录。
+- 清理 `chassisd`、`ifd`、`l2d`、`switchd`（`sdk_init.c`、`fm10k_eye.c`）、`fm10k_eye_scan.c` 及后端 `service.py` 遥测新鲜度与草稿有效期中的 6 类墙钟（`CLOCK_REALTIME`）定时器依赖，改用单调时钟，避免 NTP 校时跳变触发误超时或数据误判过期。
+- 消除 `chassisd` 在 FM10K 原生模式及接口不支持时的无效旧传感器 RPC 轮询报错；非 ASIC 原生守护进程（除 `switchd` 外）启用受限 `Restart=on-failure`（`RestartSec=3s`、`StartLimitIntervalSec=60`、`StartLimitBurst=5`）；放宽 `fm10k_eye_preempt()` 等待列排空与微码恢复上限至 20 秒；`fm10k_monitor.c` 增加 `rx_power_qualification_reason` 明确报告未验证光模块料号的拒绝原因并保持 fail-closed。
+- 后端并发与安全加固：确认/回滚使用 `OwnerQueue` 125 秒超时并统一映射 `TimeoutError` 为 `HTTP 504`；作业快照 `deepcopy` 收敛至持锁区间消除并发竞争；OTA 安装请求在完成忙状态检查后释放锁再转发 worker 避免阻塞只读接口；`netlab.py` 缓存动态加载的 `bin/cli/session.py` IPC 客户端模块；`audit.jsonl` 以 `0600` 创建且读取接口跳过损坏行并报告 `malformed_lines`；管理员改密后及 OTA 提交后自动清理明文 `initial-admin.json`。
+- 修复 `tests/native_scope_test.c` 时钟节拍相等导致的并发测试竞态，并新增覆盖原生 STP 准入、核心守护进程、PFC/QoS、OTA 清理及前后端交互的回归用例。
+
+### 前端体验与交互修复
+
+- 流量管理页将「802.1p 优先级 → 队列（TC）映射」与「队列（TC）DRR 权重」拆分为独立双表，RoCE 启用时即便全局调度为严格优先级也解锁 DRR 权重编辑并明确标注保留队列语义。
+- 链路聚合列表改用稳定对象 key（`lagKey`）修复修改聚合名称时输入框失焦问题，并补齐 LAG、RSTP、LLDP、IGMP 运行态手动刷新按钮与加载/错误反馈。
+- `numbers()` 与 `tagged()` 改为 `parsePositiveIntList()` 过滤非法输入和脏数据并规范回写；MAC 清理、RSTP 与端口镜像端口列表改由草稿配置 `draftActivePorts` 推导，合口/拆分草稿未提交前即可同步联动。
+- `EyeDiagram.vue` 增加非 HTTPS 环境下 `crypto.randomUUID` 降级兼容，并修复启动/取消失败时的错误提示与误轮询问题。
+- `OtaUpdates.vue` 动态展示后端返回的仓库名称（公开默认回退 `AAA404/fm10k-controlpanel-public`）；`inactiveReferences()` 补全子口 `RoCE`、`MTU`、`LLDP`、`RSTP`（含 `port_priority !== 128`）及 `IGMP`（含 `direct_receiver`）引用检查。
+
+本版本完成后端、原生 C、前端构建、脚本及公开发布门禁自动化回归；具体板卡的端口转发、无损拥塞与长期稳定性仍须由部署者按 `docs/HARDWARE_ACCEPTANCE.md` 独立验收。
 
 ## v0.2.4 实板在线升级恢复
 

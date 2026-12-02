@@ -205,7 +205,10 @@ int main(int argc, char **argv) {
     assert(!nl_port_scope_enter_epoch_mask(0x11, old_packet));
     assert(nl_port_scope_enter_epoch_mask(0xf0, old_packet)); nl_port_scope_leave_mask(0xf0);
     assert(nl_port_scope_packet_enter(5, old_packet)); nl_port_scope_leave(5);
-    assert(nl_port_scope_packet_enter(1, nl_port_scope_clock())); nl_port_scope_leave(1);
+    /* Equal clock ticks intentionally cannot prove post-resume admission. */
+    u64 resumed_tick = nl_port_scope_clock(), new_packet;
+    do { new_packet = nl_port_scope_clock(); } while (new_packet <= resumed_tick);
+    assert(nl_port_scope_packet_enter(1, new_packet)); nl_port_scope_leave(1);
     pthread_t worker;
     atomic_store(&running, true);
     assert(!pthread_create(&worker, NULL, traffic, NULL));

@@ -250,3 +250,41 @@ def test_preflight_rejects_malformed_nested_configuration(value):
     assert not preflight(raw)["valid"]
     raw["qos"] = {"roce": value}
     assert not preflight(raw)["valid"]
+
+
+def test_roce_buffer_budget_operational_diagnostics_dscp_suggestion_and_watchdog_diff_labels():
+    from fm10k_controlpanel.port_modes import configuration_changes
+    from fm10k_controlpanel.roce import buffer_budget, preflight
+
+    b1518 = buffer_budget(1518)
+    assert b1518["max_frame_bytes"] == 1540 and b1518["overshoot_bytes"] == 46272 and b1518["remaining_bytes"] == 813888
+    b9216 = buffer_budget(9216)
+    assert b9216["max_frame_bytes"] == 9240 and b9216["overshoot_bytes"] == 277248 and b9216["remaining_bytes"] == 582912
+
+    c = roce_configuration()
+    parts = diagnostic_parts(c)
+    parts["flow-control"].find("./flow-control/interface[@port='13']").set("rx-class-mask-hardware", "8")
+    parts["watermarks"] = parse_xml(
+        b'<qos-watermarks><watermarks><shared-memory id="1" pause-on-wm="813888" pause-off-wm="406848"/></watermarks></qos-watermarks>'
+    )
+    op = decode_operational(parts, c, 11)
+    assert op["budget"]["operational_shared_pause_on_bytes"] == 813888
+    assert op["budget"]["operational_shared_pause_off_bytes"] == 406848
+    p13 = next(p for p in op["ports"] if p["port"] == 13)
+    assert p13["rx_class_mask_hardware"] == 8 and p13["pc3_smp"] == 1
+
+    raw = c.model_dump(mode="json")
+    raw["qos"]["roce"]["classification"] = "dscp"
+    raw["qos"]["trust"] = "ieee-802.1p"
+    raw["ports"]["1"].update(enabled=True, pvid=10)
+    pf = preflight(raw)
+    trust_suggestion = next(s for s in pf["suggestions"] if s["path"] == "qos.trust")
+    assert "DSCP" in trust_suggestion["label"]
+
+    from fm10k_controlpanel.service import differences
+    updated = c.model_copy(deep=True)
+    updated.qos.roce.watchdog.enabled = True
+    updated.qos.roce.watchdog.detect_ms = 1000
+    labels = {item["path"]: item["label"] for item in configuration_changes(c, updated, differences)}
+    assert labels["/qos/roce/watchdog/enabled"] == "RoCE · PFC watchdog 启用"
+    assert labels["/qos/roce/watchdog/detect_ms"] == "RoCE · PFC watchdog 检测时间（毫秒）"

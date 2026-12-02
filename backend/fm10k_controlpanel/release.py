@@ -215,7 +215,8 @@ class GitHubReleases:
         # Ignore HTTP(S)_PROXY environment inherited from other applications.
         self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), GitHubRedirects())
 
-    def _open(self, suffix: str, *, binary=False):
+    def _open(self, suffix: str, *, binary=False, timeout: float = 15.0,
+              deadline: float | None = None, backoff_scale: float = 1.0):
         if not re.fullmatch(r"/releases/(?:latest|assets/[1-9][0-9]*|tags/v[0-9]+\.[0-9]+\.[0-9]+)", suffix):
             raise ReleaseError("unsupported GitHub API request")
         headers = {"Accept": "application/octet-stream" if binary else "application/vnd.github+json",
@@ -223,8 +224,14 @@ class GitHubReleases:
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         for attempt in range(3):
+            attempt_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.2:
+                    raise ReleaseError("GitHub connection failed; check DNS, HTTPS access and system time")
+                attempt_timeout = min(timeout, remaining)
             try:
-                return self.opener.open(urllib.request.Request(API + suffix, headers=headers), timeout=15)
+                return self.opener.open(urllib.request.Request(API + suffix, headers=headers), timeout=attempt_timeout)
             except urllib.error.HTTPError as error:
                 messages = {401: "GitHub credential is invalid", 403: "GitHub access denied or API rate limit reached",
                             404: "No published release is accessible; a private repository needs a read-only server credential"}
@@ -232,17 +239,24 @@ class GitHubReleases:
             except (OSError, urllib.error.URLError):
                 if attempt == 2:
                     raise ReleaseError("GitHub connection failed; check DNS, HTTPS access and system time") from None
-                time.sleep(attempt + 1)
+                delay = (attempt + 1) * backoff_scale
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - time.monotonic() - 0.5))
+                if delay > 0:
+                    time.sleep(delay)
 
-    def _bytes(self, suffix, limit, *, binary=False):
-        with self._open(suffix, binary=binary) as response:
+    def _bytes(self, suffix, limit, *, binary=False, timeout: float = 15.0,
+               deadline: float | None = None, backoff_scale: float = 1.0):
+        with self._open(suffix, binary=binary, timeout=timeout, deadline=deadline, backoff_scale=backoff_scale) as response:
             raw = response.read(limit + 1)
         if len(raw) > limit:
             raise ReleaseError("GitHub response exceeds size limit")
         return raw
 
     def latest(self) -> dict:
-        release = load_json(self._bytes("/releases/latest", 1024 * 1024))
+        # Keep the complete 2-step check strictly below updates.py (35s) and fm10k-update@.service (40s).
+        deadline = time.monotonic() + 26.0
+        release = load_json(self._bytes("/releases/latest", 1024 * 1024, timeout=4.0, deadline=deadline, backoff_scale=0.5))
         if (not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False
                 or type(release.get("id")) is not int or release["id"] <= 0):
             raise ReleaseError("only published stable GitHub releases are supported")
@@ -260,7 +274,7 @@ class GitHubReleases:
                 raise ReleaseError("ambiguous GitHub release assets")
             assets[name] = asset
         descriptor = assets.get(MANIFEST_NAME)
-        raw = self.asset_bytes(descriptor, 128 * 1024)
+        raw = self.asset_bytes(descriptor, 128 * 1024, timeout=4.0, deadline=deadline, backoff_scale=0.5)
         manifest_digest = hashlib.sha256(raw).hexdigest()
         if descriptor.get("digest") not in (None, "sha256:" + manifest_digest):
             raise ReleaseError("GitHub manifest asset digest mismatch")
@@ -283,9 +297,11 @@ class GitHubReleases:
             raise ReleaseError("missing or invalid GitHub release asset")
         return asset["id"]
 
-    def asset_bytes(self, asset, maximum):
+    def asset_bytes(self, asset, maximum, *, timeout: float = 15.0,
+                    deadline: float | None = None, backoff_scale: float = 1.0):
         identifier = self._asset_id(asset, maximum)
-        raw = self._bytes(f"/releases/assets/{identifier}", maximum, binary=True)
+        raw = self._bytes(f"/releases/assets/{identifier}", maximum, binary=True,
+                          timeout=timeout, deadline=deadline, backoff_scale=backoff_scale)
         if len(raw) != asset["size"]:
             raise ReleaseError("truncated GitHub release asset")
         return raw

@@ -133,11 +133,14 @@ def group_for_port(port: int) -> int:
     return EPLS[(port - 1) // 4]
 
 
-def bandwidth(configuration: SwitchConfiguration) -> dict:
+def bandwidth(configuration: SwitchConfiguration, *, te_mbps: tuple[int, int] | list[int] | None = None) -> dict:
+    from .platform_config import internal_reserved_gbps
     external = sum(configuration.speed(p) for p in configuration.active_ports())
-    return {"external_gbps": external, "internal_reserved_gbps": 20,
-            "total_scheduler_gbps": external + 20, "sku_budget_gbps": 600,
-            "reference_hard_limit_gbps": 647.5, "over_sku_budget": external + 20 > 600,
+    reserved = internal_reserved_gbps(te_mbps)
+    total = external + reserved
+    return {"external_gbps": external, "internal_reserved_gbps": reserved,
+            "total_scheduler_gbps": total, "sku_budget_gbps": 600,
+            "reference_hard_limit_gbps": 647.5, "over_sku_budget": total > 600,
             "throughput_verified": False}
 
 

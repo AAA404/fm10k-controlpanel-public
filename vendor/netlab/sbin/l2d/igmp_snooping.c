@@ -66,6 +66,7 @@ typedef struct {
     u64 leaves;
     u64 aged;
     u64 invalid;
+    u64 igmpv3_ignored;
     u64 rx_events;
     u64 ignored_scope;
     u64 apply_failures;
@@ -602,6 +603,8 @@ static int frame_igmp_group(const u8 *frame, int frame_len, u8 *type,
     if (checksum16(igmp, igmp_len) != 0)
         return -1;
     *type = igmp[0];
+    if (*type == 0x22)
+        return 2;
     if (*type != 0x12 && *type != 0x16 && *type != 0x17)
         return 1;
     value = ((u32)igmp[4] << 24) | ((u32)igmp[5] << 16) |
@@ -829,6 +832,19 @@ static void *packet_thread(void *arg) {
         if (header < 0) continue;
         int parse_status = frame_igmp_group(
             event + header, len - header, &type, group, &group_ip, mac);
+        if (parse_status == 2) {
+            bool log_first = false;
+            pthread_mutex_lock(&g_igmp.lock);
+            g_igmp.igmpv3_ignored++;
+            log_first = g_igmp.igmpv3_ignored == 1;
+            pthread_mutex_unlock(&g_igmp.lock);
+            if (log_first) {
+                NL_LOG_WARN("IGMP snooping ignored IGMPv3 membership report "
+                            "(type 0x22) on port %d vlan %d; only IGMPv1/v2 "
+                            "is supported", port, vid);
+            }
+            continue;
+        }
         if (parse_status > 0)
             continue;
         if (parse_status < 0) {
@@ -957,7 +973,7 @@ int igmp_snooping_init(void) {
     atomic_init(&g_igmp.thread_running, false);
     if (pthread_mutex_init(&g_igmp.lock, NULL) != 0)
         return -1;
-    nl_port_scope_on_resume(resume_listener_timers);
+    nl_port_scope_on_resume_monotonic(resume_listener_timers);
     g_igmp.stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (g_igmp.stop_fd < 0) {
         pthread_mutex_destroy(&g_igmp.lock);
@@ -1040,7 +1056,7 @@ int igmp_snooping_show(nl_conn *conn, nl_msg_hdr *msg) {
         buf, IGMP_SHOW_BYTES, &off,
         "<igmp-snooping enabled=\"%s\" timeout=\"%d\" "
         "reports=\"%llu\" leaves=\"%llu\" aged=\"%llu\" "
-        "invalid=\"%llu\" rx-events=\"%llu\" "
+        "invalid=\"%llu\" igmpv3-ignored=\"%llu\" rx-events=\"%llu\" "
         "ignored-scope=\"%llu\" last-port=\"%d\" "
         "last-vlan=\"%d\" last-resolved-vlan=\"%d\" "
         "last-type=\"0x%02x\" "
@@ -1052,6 +1068,7 @@ int igmp_snooping_show(nl_conn *conn, nl_msg_hdr *msg) {
         (unsigned long long)g_igmp.leaves,
         (unsigned long long)g_igmp.aged,
         (unsigned long long)g_igmp.invalid,
+        (unsigned long long)g_igmp.igmpv3_ignored,
         (unsigned long long)g_igmp.rx_events,
         (unsigned long long)g_igmp.ignored_scope,
         g_igmp.last_port, g_igmp.last_vid,

@@ -146,8 +146,80 @@ def test_native_units_start_only_through_single_owner_and_private_ipc(tmp_path):
     switch=engine.service_text("switchd",paths)
     config=engine.service_text("configd",paths)
     assert "PrivateIPC=yes" in switch and "fm10k-identityd.service" in switch
+    assert "Restart=no\n" in switch
     assert "fm10k-switchd.service" in config and "PartOf=fm10k-switch.target" in config
     assert "fm10k-testpoint.service" in switch
+    for daemon in engine.DAEMONS:
+        if daemon == "switchd":
+            continue
+        unit = engine.service_text(daemon, paths)
+        assert "Restart=on-failure\n" in unit and "RestartSec=3s\n" in unit and "StartLimitBurst=5\n" in unit
+    worker_unit = (Path(__file__).resolve().parents[1] / "deploy/systemd/fm10k-update-worker.service").read_text()
+    assert "After=local-fs.target" in worker_unit
+    assert "Before=fm10k-switch.target fm10k-switchd.service" in worker_unit
+    assert "network-online.target" not in worker_unit
+
+
+def test_upgrade_excludes_audit_logs_and_initial_admin_prunes_stale_and_gates_preparing_eye(upgrade_fixture, monkeypatch):
+    source, paths, options, commands, health_calls, _ = upgrade_fixture
+    (paths.native_state / "config/mgmtd-audit.log").write_text("poll line\n")
+    (paths.native_state / "config/mgmtd-audit.log.1").write_text("rotated line\n")
+    (paths.native_state / "initial-admin.json").write_text('{"username":"admin","password":"old-initial-password"}')
+    stale_stage = paths.base / ".stage-old"
+    stale_stage.mkdir()
+    stale_rb = paths.base / ".rollback-old"
+    stale_rb.mkdir()
+    stale_dl = paths.updates / "downloads/old-job"
+    stale_dl.mkdir(parents=True)
+    result = engine.upgrade(source, **options)
+    checkpoint = Path(result["checkpoint"])
+    assert not (checkpoint / "native-state/config/mgmtd-audit.log").exists()
+    assert not (checkpoint / "native-state/config/mgmtd-audit.log.1").exists()
+    assert not (checkpoint / "native-state/initial-admin.json").exists()
+    assert not (paths.native_state / "initial-admin.json").exists()
+    assert not stale_stage.exists() and not stale_rb.exists() and not stale_dl.exists()
+    assert checkpoint.exists()
+
+    # Verify snapshot() blocks OTA during preparing and reading eye scan states.
+    import fm10k_controlpanel.netlab as netlab_mod
+    for eye_state in ("preparing", "reading"):
+        class FakeBackend:
+            def snapshot(self): return {"hardware_write_ready": True, "pending": None}
+            def eye_read(self): return {"state": eye_state}
+            def close(self): pass
+        monkeypatch.setattr(netlab_mod, "NetlabBackend", FakeBackend)
+        with pytest.raises(ReleaseError, match="eye scanning"):
+            engine.snapshot()
+
+
+def test_early_abort_and_prune_never_delete_previous_valid_rollback_checkpoint(upgrade_fixture):
+    source, paths, options, commands, _, _ = upgrade_fixture
+    previous = paths.base / ".rollback-previous-valid"
+    previous.mkdir()
+    (previous / "rollback.deb").write_bytes(b"valid previous rollback")
+    empty_stale = paths.base / ".rollback-empty-aborted"
+    empty_stale.mkdir()
+
+    # Simulate eye scan / pending commit starting between preflight snapshot and pre-stop snapshot.
+    calls = {"n": 0}
+    real_snapshot = options["read_snapshot"]
+    def fail_second_snapshot():
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ReleaseError("finish configuration confirmation, recovery or eye scanning before updating")
+        return real_snapshot()
+    options["read_snapshot"] = fail_second_snapshot
+
+    with pytest.raises(ReleaseError, match="eye scanning"):
+        engine.upgrade(source, **options)
+    # Empty new backup and stage dirs were removed immediately on early abort.
+    assert not (paths.base / ".stage-test").exists()
+    assert commands[-1] == ("systemctl", "start", "fm10k-panel.service")
+
+    # Even if an empty newer .rollback-* exists, prune_artifacts keeps the valid checkpoint and removes the empty one.
+    engine.prune_artifacts(paths)
+    assert previous.exists() and (previous / "rollback.deb").read_bytes() == b"valid previous rollback"
+    assert not empty_stale.exists()
 
 
 def test_recovery_can_resume_after_interrupted_rollback(upgrade_fixture,monkeypatch):
@@ -315,6 +387,11 @@ def test_new_install_generates_closed_configuration_and_private_credentials(tmp_
     assert "address in assigned" in wait_script.read_text()
     assert f"ExecCondition=/usr/bin/python3 -I -B {wait_script} mgmt0 192.0.2.10" in nginx_dropin.read_text()
     assert "TimeoutStartSec=210" in nginx_dropin.read_text()
+    # The management cable/DHCP lease can arrive after the bounded condition
+    # exits 255. Keep retrying so HTTPS recovers without a manual restart.
+    assert "StartLimitIntervalSec=0" in nginx_dropin.read_text()
+    assert "Restart=on-failure" in nginx_dropin.read_text()
+    assert "RestartSec=5s" in nginx_dropin.read_text()
     assert all("start" not in command and "restart" not in command for command in commands)
 
 

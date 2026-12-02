@@ -20,8 +20,10 @@ class AccountWriteUncertain(OSError):
 
 
 class Auth:
-    def __init__(self, directory: Path, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, directory: Path, clock=time.time, monotonic=time.monotonic,
+                 initial_credentials_path: Path | None = None):
         self.path = directory / "accounts.json"
+        self.initial_credentials_path = initial_credentials_path or (directory / "initial-admin.json")
         self.clock = clock
         self.monotonic = monotonic
         self.lock = threading.RLock()
@@ -97,6 +99,12 @@ class Auth:
                 # when the caller cannot know whether the new file committed.
                 self.sessions.clear()
                 raise AccountWriteUncertain("账号保存结果需核对，会话已失效；请重新登录确认使用的凭据") from None
+            if update.new_password is not None:
+                for candidate in (self.initial_credentials_path, Path("/var/lib/fm10k-controlpanel-native/initial-admin.json")):
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             self.sessions.clear()
             self.failures.clear()
             return self.new_session(update.username)

@@ -171,6 +171,8 @@ def compile_configuration(configuration: SwitchConfiguration, job_id="0" * 32) -
             vnode = element(igmp, "vlan")
             element(vnode, "name", vlan_name(vid))
             for number in sorted(c.active_ports()):
+                if number in members:
+                    continue
                 port = c.ports[number]
                 if vid not in {port.pvid, *port.tagged_vlans}:
                     continue

@@ -880,6 +880,8 @@ bool l2_hw_qos_dscp_mismatch(int dscp, int priority) {
     return true;
 }
 
+static bool parse_decimal_int(const char *text, int *out);
+
 bool l2_hw_qos_pfc_mismatch(const cfg_qos_pfc_intent *entry) {
     if (entry && !entry->port.is_aggregate && forced_port(entry->port.hw_port)) return true;
     const char *resp = NULL;
@@ -935,8 +937,13 @@ bool l2_hw_qos_pfc_mismatch(const cfg_qos_pfc_intent *entry) {
         }
         if (port == entry->port.hw_port) {
             int expected_tx_mode = entry->tx_class_mask ? 1 : 0;
+            int expected_pc3_smp = entry->lossless_smp_mask == 2 ? 1 : 2;
             fm10k_pfc_wd_policy watchdog = fm10k_pfc_wd_default_policy();
             char wd[32];
+            char pc3_s[32] = {0};
+            char rx_hw_s[32] = {0};
+            int pc3_smp = -1;
+            int rx_hw = -1;
             const char *keys[] = {"watchdog-detect-ms", "watchdog-recovery-ms", "watchdog-cooldown-ms"};
             uint32_t *values[] = {&watchdog.detect_ms, &watchdog.recovery_ms, &watchdog.cooldown_ms};
             for (unsigned i = 0; i < 3; ++i) {
@@ -946,18 +953,33 @@ bool l2_hw_qos_pfc_mismatch(const cfg_qos_pfc_intent *entry) {
                 if (!*wd || *tail || value > UINT32_MAX) return true;
                 *values[i] = (uint32_t)value;
             }
+            if (l2_extract_xml_attr(p, end, "pc3-smp", pc3_s,
+                                    sizeof(pc3_s)) != 0 ||
+                !parse_decimal_int(pc3_s, &pc3_smp))
+                return true;
+            if (l2_extract_xml_attr(p, end, "rx-class-mask-hardware", rx_hw_s,
+                                    sizeof(rx_hw_s)) != 0 ||
+                !parse_decimal_int(rx_hw_s, &rx_hw))
+                return true;
             /* Planning may observe a live recovery lease. It must compare
              * the configured policy without mistaking a leased mask for a
              * persistent change; the owner restores it before capture. */
             if (l2_extract_xml_attr(p, end, "watchdog-phase", wd, sizeof(wd)) == 0 &&
                 atoi(wd) == HAL_PFC_WD_RECOVERING &&
                 l2_extract_xml_attr(p, end, "watchdog-saved-rx-mask", wd, sizeof(wd)) == 0 &&
-                atoi(wd) == 8 && rx == 0 && watchdog.detect_ms) rx = 8;
+                atoi(wd) == 8 && rx == 0 && watchdog.detect_ms) {
+                rx = 8;
+                if (rx_hw == 0)
+                    rx_hw = 8;
+            }
             return rx != entry->rx_class_mask ||
+                   (rx_hw >= 0 && rx_hw != entry->rx_class_mask) ||
+                   (rx_hw < 0 && entry->rx_class_mask != 0) ||
                    tx_mode != expected_tx_mode ||
                    tx != entry->tx_class_mask ||
                    lossless != entry->lossless_smp_mask ||
                    shared != entry->shared_pause_mask ||
+                   pc3_smp != expected_pc3_smp ||
                    !fm10k_pfc_wd_policy_equal(&watchdog, &entry->watchdog);
         }
         p += strlen("<interface ");
@@ -1314,6 +1336,8 @@ bool l2_hw_qos_watermark_mismatch(const cfg_qos_watermark_intent *entry) {
     }
     if (!switch_attr && entry->port.hw_port <= 0)
         return false;
+    if (!switch_attr && !entry->port.is_aggregate && forced_port(entry->port.hw_port))
+        return true;
 
     rn = hardware_qos_readback("watermarks", &resp, &ec);
     L2_HW_RPC_OR_RETURN(rn, ec, false);

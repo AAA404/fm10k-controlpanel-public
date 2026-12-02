@@ -1,6 +1,29 @@
 import type { Configuration, PortConfig, PortGroup, SplitVlanBackup } from './types'
 
 export const groupBase = (group: PortGroup) => [0,1,2,5,6,7].indexOf(group.epl)*4+1
+
+export function activePortIds(groups: PortGroup[]): number[] {
+  const ids: number[] = []
+  for (const group of groups) {
+    const base = groupBase(group)
+    if (base < 1) continue
+    if (group.mode === 'split') ids.push(base, base + 1, base + 2, base + 3)
+    else ids.push(base)
+  }
+  return ids.sort((a, b) => a - b)
+}
+
+export function parsePositiveIntList(text: string): number[] {
+  const trimmed = text.trim()
+  if (!trimmed) return []
+  const values: number[] = []
+  for (const token of trimmed.split(/[,，\s]+/)) {
+    if (!token || !/^\d+$/.test(token)) continue
+    const value = Number(token)
+    if (Number.isSafeInteger(value) && value > 0) values.push(value)
+  }
+  return values
+}
 export const vlanMembers = (port: SplitVlanBackup) => [...new Set([
   ...(port.pvid === null ? [] : [port.pvid]), ...port.tagged_vlans,
 ])].sort((a,b) => a-b)
@@ -57,12 +80,15 @@ export function inactiveReferences(configuration: Configuration, group: PortGrou
   const messages: string[] = [], base = groupBase(group)
   for (let id = base+1; id <= base+3; id++) {
     const port = configuration.ports[id]!, refs = []
-    if (port.edge || port.bpdu_guard || port.path_cost) refs.push('RSTP')
+    if (configuration.qos.roce.enabled && configuration.qos.roce.ports.includes(id)) refs.push('RoCE')
+    if (port.mtu !== 1518) refs.push('MTU')
+    if (!port.lldp) refs.push('LLDP')
+    if (port.edge || port.bpdu_guard || port.path_cost || port.port_priority !== 128) refs.push('RSTP')
     if (port.ingress_kbps || port.egress_kbps || Object.values(port.storm).some(Boolean)) refs.push('流量策略')
     for (const lag of configuration.lags.filter(lag => lag.members.includes(id))) refs.push(lag.name)
     if (configuration.static_macs.some(mac => mac.port === id)) refs.push('静态 MAC')
     if (configuration.mirror.enabled && [configuration.mirror.source,configuration.mirror.destination].includes(id)) refs.push('镜像')
-    if (configuration.igmp.router_ports.includes(id) || configuration.igmp.fast_leave_ports.includes(id) ||
+    if (port.direct_receiver || configuration.igmp.router_ports.includes(id) || configuration.igmp.fast_leave_ports.includes(id) ||
         configuration.igmp.static_groups.some(group => group.ports.includes(id))) refs.push('IGMP')
     if (refs.length) messages.push('P'+id+'：'+refs.join('、'))
   }

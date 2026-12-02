@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(root,'frontend/src/portModes.ts'),'utf8
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}})
 const helpers = {}
 new Function('exports',compiled.outputText)(helpers)
-const {changeGroupMode,inactiveReferences} = helpers
+const {activePortIds,changeGroupMode,inactiveReferences,parsePositiveIntList} = helpers
 const seed = spawnSync(python,['-c','from fm10k_controlpanel.models import SwitchConfiguration; print(SwitchConfiguration().model_dump_json())'],{cwd:root,env,encoding:'utf8'})
 assert.equal(seed.status,0,seed.stderr)
 const initial = JSON.parse(seed.stdout), cases = [], clone = value => structuredClone(value)
@@ -74,6 +74,35 @@ c.lags=[{name:'ae0',members:[6,7],mode:'active',minimum_links:1,periodic:'fast'}
 changeGroupMode(c,group,'100g')
 assert.deepEqual(inactiveReferences(c,group),['P6：ae0','P7：ae0'])
 assert.deepEqual(c.lags[0].members,[6,7],'unrelated references are reported, never silently deleted')
+
+c=split();group=c.groups[1]
+c.qos.roce.enabled=true;c.qos.roce.ports=[5,6]
+changeGroupMode(c,group,'100g')
+assert.deepEqual(inactiveReferences(c,group),['P6：RoCE'])
+c.qos.roce.enabled=false
+assert.deepEqual(inactiveReferences(c,group),[])
+
+c=split();group=c.groups[1]
+c.ports[6].mtu=9216
+c.ports[7].lldp=false
+c.ports[7].port_priority=64
+c.ports[8].direct_receiver=true
+changeGroupMode(c,group,'100g')
+assert.deepEqual(inactiveReferences(c,group),['P6：MTU','P7：LLDP、RSTP','P8：IGMP'])
+Object.assign(c.ports[6],{mtu:1518})
+Object.assign(c.ports[7],{lldp:true,port_priority:128})
+Object.assign(c.ports[8],{direct_receiver:false})
+assert.deepEqual(inactiveReferences(c,group),[])
+
+c=clone(initial)
+assert.deepEqual(activePortIds(c.groups),[1,5,9,13,17,21])
+c.groups[1].mode='split'
+assert.deepEqual(activePortIds(c.groups),[1,5,6,7,8,9,13,17,21])
+
+assert.deepEqual(parsePositiveIntList(''),[])
+assert.deepEqual(parsePositiveIntList('   '),[])
+assert.deepEqual(parsePositiveIntList('1, '),[1])
+assert.deepEqual(parsePositiveIntList('1, a, 5, 0, -2, 3.5, 10，20'),[1,5,10,20])
 
 const checked = spawnSync(python,['-c',`
 import json,sys

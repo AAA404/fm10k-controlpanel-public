@@ -295,10 +295,13 @@ def service_text(name, paths):
         dependencies.append("fm10k-configd.service")
     executable = paths.native / "vendor/netlab/build" / ("netlab-daemon-launch" if name in ("identityd", "chassisd") else name)
     command = str(executable) + (" " + name if name in ("identityd", "chassisd") else "")
+    recoverable = name != "switchd"
+    unit_limits = "\nStartLimitIntervalSec=60\nStartLimitBurst=5" if recoverable else ""
+    restart_policy = "Restart=on-failure\nRestartSec=3s\n" if recoverable else "Restart=no\n"
     return ("[Unit]\nDescription=FM10840 native " + name + "\nAfter=" + " ".join(dependencies) +
-            "\nPartOf=fm10k-switch.target\nConflicts=" + " ".join(LEGACY_UNITS) +
+            "\nPartOf=fm10k-switch.target\nConflicts=" + " ".join(LEGACY_UNITS) + unit_limits +
             f"\n\n[Service]\nType=simple\nUser=root\nGroup=root\nWorkingDirectory={paths.native}/vendor/netlab\n"
-            f"EnvironmentFile={paths.etc}/native.env\nExecStart={command}\nRestart=no\n"
+            f"EnvironmentFile={paths.etc}/native.env\nExecStart={command}\n{restart_policy}"
             "TimeoutStartSec=180\nTimeoutStopSec=30\nKillMode=control-group\nUMask=0077\n" +
             ("PrivateIPC=yes\n" if name == "switchd" else "") + "\n[Install]\nWantedBy=fm10k-switch.target\n")
 
@@ -388,9 +391,13 @@ def configure_native(paths: Paths, profile, management_interface, management_ip,
     atomic_write(wait_script, WAIT_MANAGEMENT_SCRIPT.encode(), 0o644)
     nginx_dropin = paths.root / "etc/systemd/system/nginx.service.d/fm10k-controlpanel.conf"
     atomic_write(nginx_dropin, (
+        "[Unit]\n"
+        "StartLimitIntervalSec=0\n\n"
         "[Service]\n"
         f"ExecCondition=/usr/bin/python3 -I -B {wait_script} {management_interface} {management_ip}\n"
         "TimeoutStartSec=210\n"
+        "Restart=on-failure\n"
+        "RestartSec=5s\n"
     ).encode(), 0o644)
     runner("nginx", "-t", timeout=30)
     runner("systemd-analyze", "verify", *[paths.root / f"etc/systemd/system/fm10k-{name}.service" for name in DAEMONS])
@@ -405,7 +412,8 @@ def snapshot():
     try:
         state = backend.snapshot()
         eye = backend.eye_read()
-        if not state["hardware_write_ready"] or state["pending"] or eye.get("state") in {"running", "queued", "cancelling", "restoring"}:
+        if not state["hardware_write_ready"] or state["pending"] or eye.get("state") in {
+                "preparing", "running", "queued", "cancelling", "reading", "restoring"}:
             raise ReleaseError("finish configuration confirmation, recovery or eye scanning before updating")
         return state
     finally:
@@ -565,14 +573,91 @@ def _tree_digests(path):
     return {item.relative_to(path).as_posix(): sha256(item) for item in path.rglob("*") if item.is_file()}
 
 
-def checkpoint_copy(source, destination):
+def _checkpoint_excluded(name: str) -> bool:
+    return (name == "initial-admin.json" or name.startswith("mgmtd-audit.log")
+            or name.endswith(".log") or ".log." in name)
+
+
+def _checkpoint_ignore(directory, names):
+    return {name for name in names if _checkpoint_excluded(name)}
+
+
+def checkpoint_copy(source, destination, *, ignore=None):
     """copytree preserves modes but not ownership; account files need both."""
-    shutil.copytree(source, destination, symlinks=True)
-    for origin in [source, *source.rglob("*")]:
-        target = destination / origin.relative_to(source)
+    shutil.copytree(source, destination, symlinks=True, ignore=ignore)
+    for target in [destination, *destination.rglob("*")]:
+        origin = source / target.relative_to(destination)
         metadata = origin.lstat()
         os.chown(target, metadata.st_uid, metadata.st_gid, follow_symlinks=False)
     sync_tree(destination)
+
+
+def _cleanup_rotated_initial_admin(paths: Paths):
+    """Remove plaintext initial-admin.json once the admin password has been rotated."""
+    initial = paths.native_state / "initial-admin.json"
+    accounts = paths.web_state / "accounts.json"
+    if not initial.is_file() or initial.is_symlink() or not accounts.is_file():
+        return
+    try:
+        from .auth import Auth
+        creds = json.loads(initial.read_bytes())
+        stored = json.loads(accounts.read_bytes())
+        if (not isinstance(creds, dict) or not isinstance(stored, dict)
+                or creds.get("username") != stored.get("username")
+                or Auth.digest(str(creds.get("password", "")), stored["salt"], stored["rounds"]) != stored.get("digest")):
+            initial.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _valid_rollback_checkpoint(entry: Path) -> bool:
+    package = entry / "rollback.deb"
+    return package.is_file() and not package.is_symlink()
+
+
+def prune_artifacts(paths: Paths, *, keep_rollback: Path | None = None, keep_download: str | None = None):
+    """Bound OTA disk usage while preserving the latest valid recovery checkpoint."""
+    if paths.base.is_dir():
+        rollbacks = []
+        failed = []
+        for entry in paths.base.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            name = entry.name
+            if name.startswith((".stage-", ".restore-")):
+                shutil.rmtree(entry, ignore_errors=True)
+            elif name.startswith(".rollback-"):
+                rollbacks.append(entry)
+            elif name.startswith(".failed-"):
+                failed.append(entry)
+        valid_rollbacks = [entry for entry in rollbacks if _valid_rollback_checkpoint(entry)]
+        keep_rb = (keep_rollback.resolve()
+                   if keep_rollback is not None and keep_rollback.exists() and _valid_rollback_checkpoint(keep_rollback)
+                   else None)
+        if keep_rb is None and valid_rollbacks:
+            keep_rb = max(valid_rollbacks, key=lambda p: p.stat().st_mtime).resolve()
+        for entry in rollbacks:
+            if keep_rb is None or entry.resolve() != keep_rb:
+                shutil.rmtree(entry, ignore_errors=True)
+        if len(failed) > 1:
+            newest_failed = max(failed, key=lambda p: p.stat().st_mtime).resolve()
+            for entry in failed:
+                if entry.resolve() != newest_failed:
+                    shutil.rmtree(entry, ignore_errors=True)
+    downloads = paths.updates / "downloads"
+    if downloads.is_dir():
+        for entry in downloads.iterdir():
+            if entry.is_symlink():
+                continue
+            if keep_download and entry.name == keep_download:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
 
 
 def rollback(paths, transaction, *, runner=run, health_check=health):
@@ -636,8 +721,12 @@ def upgrade(source: Path, *, paths=None, runner=run, read_snapshot=snapshot, hea
     eye_firmware = paths.native / "hardware/eye/sbus-master-101a.bin"
     stage = stage_native(source, sdk, platform_file, metadata["profile"], paths, runner,
                          eye_firmware=eye_firmware if eye_firmware.exists() else None)
-    sync_tree(stage)
-    upgrade_admission(source, metadata, paths, runner)
+    try:
+        sync_tree(stage)
+        upgrade_admission(source, metadata, paths, runner)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     progress("installing", "正在保存配置检查点并切换原生程序与 Web 服务。")
     # Quiesce Web writes, then re-read configd. Verify its durable pointer again
     # after stopping configd to catch a concurrent CLI commit.
@@ -650,6 +739,8 @@ def upgrade(source: Path, *, paths=None, runner=run, read_snapshot=snapshot, hea
                        "configuration": before["configuration"], "target_version": version, "job_id": job_id}
         save(paths.journal, transaction)
     except BaseException:
+        shutil.rmtree(backup, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
         runner("systemctl", "start", "fm10k-panel.service")
         raise
     checkpoint_ready = False
@@ -661,7 +752,8 @@ def upgrade(source: Path, *, paths=None, runner=run, read_snapshot=snapshot, hea
             raise ReleaseError("configuration changed while entering maintenance; retry the update")
         transaction["checkpoint_digests"] = {}
         for name, origin in (("etc", paths.etc), ("native-state", paths.native_state), ("web-state", paths.web_state)):
-            checkpoint_copy(origin, backup / name)
+            ignore = _checkpoint_ignore if name == "native-state" else None
+            checkpoint_copy(origin, backup / name, ignore=ignore)
             transaction["checkpoint_digests"][name] = _tree_digests(backup / name)
         transaction["checkpoint_digests"]["native"] = _tree_digests(paths.native)
         sync_tree(paths.native)
@@ -692,6 +784,11 @@ def upgrade(source: Path, *, paths=None, runner=run, read_snapshot=snapshot, hea
         save(paths.installation, new)
         transaction["phase"] = "committed"
         save(paths.journal, transaction)
+        _cleanup_rotated_initial_admin(paths)
+        try:
+            prune_artifacts(paths, keep_rollback=backup)
+        except OSError:
+            pass
         return {"version": version, "checkpoint": str(backup)}
     except BaseException as error:
         if checkpoint_ready:
@@ -705,5 +802,9 @@ def upgrade(source: Path, *, paths=None, runner=run, read_snapshot=snapshot, hea
         else:
             transaction["phase"] = "aborted"
             save(paths.journal, transaction)
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
             start_services(runner)
         raise

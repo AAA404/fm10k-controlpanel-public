@@ -2691,8 +2691,12 @@ static int l2_build_plan_with_work(nl_yang_session *active,
             lag_missing[ae] = l2_hw_lag_missing(ae);
     }
 
-    if (l2_fm10k_groups_emit(&board_groups, 0, plan, plan_size, &off, &l2))
-        return -1;
+    {
+        int before = off;
+        if (l2_fm10k_groups_emit(&board_groups, 0, plan, plan_size, &off, &l2))
+            return -1;
+        qos_auto_pause_triggered = qos_auto_pause_triggered || off != before;
+    }
 
     if (emit_lag_member_removals(ports, n_ports, active, candidate,
                                  plan, plan_size, &off, &l2) != 0)
@@ -2710,17 +2714,21 @@ static int l2_build_plan_with_work(nl_yang_session *active,
                                        plan, plan_size, &off, &l2) != 0)
         return -1;
 
-    for (int i = 0; i < n_ports; i++) {
-        cfg_if_intent old_i;
-        cfg_if_intent new_i;
-        if (!ports[i].is_aggregate && ports[i].hw_port <= 0)
-            continue;
-        l2_read_interface_intent(active, ports[i].name, &old_i);
-        l2_read_interface_intent(candidate, ports[i].name, &new_i);
-        if (!board_groups.managed && emit_speed_delta(&ports[i], &old_i, &new_i, active,
-                             plan, plan_size, &off, &l2,
-                             err, err_size) != 0)
-            return -1;
+    {
+        int before = off;
+        for (int i = 0; i < n_ports; i++) {
+            cfg_if_intent old_i;
+            cfg_if_intent new_i;
+            if (!ports[i].is_aggregate && ports[i].hw_port <= 0)
+                continue;
+            l2_read_interface_intent(active, ports[i].name, &old_i);
+            l2_read_interface_intent(candidate, ports[i].name, &new_i);
+            if (!board_groups.managed && emit_speed_delta(&ports[i], &old_i, &new_i, active,
+                                 plan, plan_size, &off, &l2,
+                                 err, err_size) != 0)
+                return -1;
+        }
+        qos_auto_pause_triggered = qos_auto_pause_triggered || off != before;
     }
 
     if (emit_static_mac_deletes(old_static, n_old_static,
@@ -2878,37 +2886,45 @@ static int l2_build_plan_with_work(nl_yang_session *active,
             return -1;
     }
 
-    if (l2_fm10k_groups_emit(&board_groups, 1, plan, plan_size, &off, &l2))
-        return -1;
+    {
+        int before = off;
+        if (l2_fm10k_groups_emit(&board_groups, 1, plan, plan_size, &off, &l2))
+            return -1;
+        qos_auto_pause_triggered = qos_auto_pause_triggered || off != before;
+    }
     bool mtu_reselect[CFG_AE_LIMIT];
     lag_reselection_scope(ports, n_ports, active, candidate, mtu_reselect);
-    for (int i = 0; i < n_ports; ++i) {
-        cfg_if_intent old_i, new_i;
-        if (!ports[i].is_aggregate && ports[i].hw_port <= 0) continue;
-        /* Removed aggregates have no target MTU. Resetting the old object
-         * before deletion also fails when recovery has already removed it. */
-        if (ports[i].is_aggregate && !l2_aggregate_configured(candidate, ports[i].name)) continue;
-        if (!l2_fm10k_port_active(&board_groups, ports[i].hw_port)) continue;
-        bool force = ports[i].is_aggregate && lag_missing[ports[i].ae_id];
-        if (board_groups.managed && !ports[i].is_aggregate) {
-            const char *old_lag = l2_get_lag_member(active, ports[i].name);
-            const char *new_lag = l2_get_lag_member(candidate, ports[i].name);
-            int ae = l2_ae_id(new_lag);
-            if (ae >= 0 && ae < CFG_AE_LIMIT) {
-                /* Attached members inherit MTU from the aggregate. Only
-                 * detached/new members can receive an independent value. */
-                if (l2_text_eq(old_lag, new_lag) && !mtu_reselect[ae] && !lag_missing[ae]) continue;
-                force = true;
-            } else if (old_lag && *old_lag) {
-                /* Detach restores the saved independent image, which can
-                 * differ from the projected value read before this plan. */
-                force = true;
+    {
+        int before = off;
+        for (int i = 0; i < n_ports; ++i) {
+            cfg_if_intent old_i, new_i;
+            if (!ports[i].is_aggregate && ports[i].hw_port <= 0) continue;
+            /* Removed aggregates have no target MTU. Resetting the old object
+             * before deletion also fails when recovery has already removed it. */
+            if (ports[i].is_aggregate && !l2_aggregate_configured(candidate, ports[i].name)) continue;
+            if (!l2_fm10k_port_active(&board_groups, ports[i].hw_port)) continue;
+            bool force = ports[i].is_aggregate && lag_missing[ports[i].ae_id];
+            if (board_groups.managed && !ports[i].is_aggregate) {
+                const char *old_lag = l2_get_lag_member(active, ports[i].name);
+                const char *new_lag = l2_get_lag_member(candidate, ports[i].name);
+                int ae = l2_ae_id(new_lag);
+                if (ae >= 0 && ae < CFG_AE_LIMIT) {
+                    /* Attached members inherit MTU from the aggregate. Only
+                     * detached/new members can receive an independent value. */
+                    if (l2_text_eq(old_lag, new_lag) && !mtu_reselect[ae] && !lag_missing[ae]) continue;
+                    force = true;
+                } else if (old_lag && *old_lag) {
+                    /* Detach restores the saved independent image, which can
+                     * differ from the projected value read before this plan. */
+                    force = true;
+                }
             }
+            l2_read_interface_intent(active, ports[i].name, &old_i);
+            l2_read_interface_intent(candidate, ports[i].name, &new_i);
+            if (emit_mtu_delta(&ports[i], &old_i, &new_i, force,
+                    plan, plan_size, &off, &l2)) return -1;
         }
-        l2_read_interface_intent(active, ports[i].name, &old_i);
-        l2_read_interface_intent(candidate, ports[i].name, &new_i);
-        if (emit_mtu_delta(&ports[i], &old_i, &new_i, force,
-                plan, plan_size, &off, &l2)) return -1;
+        qos_auto_pause_triggered = qos_auto_pause_triggered || off != before;
     }
 
     if (emit_lag_delete_after_cleanup(active, candidate,

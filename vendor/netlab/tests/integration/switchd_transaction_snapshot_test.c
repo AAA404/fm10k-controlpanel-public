@@ -663,6 +663,17 @@ fm_status fmSetPortAttribute(fm_int sw, fm_int port,
     return FM_OK;
 }
 
+fm_status fmSetSwitchAttribute(fm_int sw, fm_int attr, void *value) {
+    (void)sw;
+    if (attr == FM_MTU_LIST && value) {
+        fm_mtuEntry *entry = value;
+        if (entry->index >= 8 || entry->mtu > 16383)
+            return FM_ERR_INVALID_ARGUMENT;
+        return FM_OK;
+    }
+    return FM_ERR_INVALID_ATTRIB;
+}
+
 fm_status fmGetPortQOS(fm_int sw, fm_int port, fm_int attr,
                        fm_int index, void *value) {
     scheduler_topology_simulator *topology = &g_sim.scheduler_staging;

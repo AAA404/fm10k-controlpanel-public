@@ -4,15 +4,20 @@
 #include "netlab/ipc.h"
 #include "netlab/log.h"
 #include "netlab/error.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 
 #define MGMTD_MAX_CONCURRENT_HANDLERS 16
+#ifndef MGMTD_AUDIT_LOG_MAX_BYTES
+#define MGMTD_AUDIT_LOG_MAX_BYTES (5UL * 1024UL * 1024UL)
+#endif
 
 typedef struct {
     u16 daemon_id;
@@ -125,26 +130,58 @@ static void note_backend_runtime(mgmtd_ctx *ctx, const mgmtd_route *route,
     rt->last_update = time(NULL);
 }
 
+static bool should_audit_request(const mgmtd_route *route, s32 result) {
+    if (result != 0)
+        return true;
+    if (!route || !route->ok)
+        return true;
+    return route->access != MGMTD_ACCESS_VIEW;
+}
+
 static void audit_request(u64 session_id, const nl_conn *conn,
                           const mgmtd_route *route, s32 result,
                           u32 payload_len, long elapsed_ms) {
     FILE *f;
     char audit_path[512];
+    char rotated_path[520];
+    struct stat st;
+    int fd;
     time_t now = time(NULL);
     char ts[64];
     struct tm tm;
 
+    if (!should_audit_request(route, result))
+        return;
     localtime_r(&now, &tm);
     strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S%z", &tm);
     mgmtd_audit_log_path(audit_path, sizeof(audit_path));
-    f = fopen(audit_path, "a");
-    if (!f)
+    if (lstat(audit_path, &st) == 0 && S_ISREG(st.st_mode) &&
+        (u64)st.st_size >= (u64)MGMTD_AUDIT_LOG_MAX_BYTES) {
+        int rn = snprintf(rotated_path, sizeof(rotated_path), "%s.1",
+                          audit_path);
+        if (rn > 0 && (size_t)rn < sizeof(rotated_path))
+            (void)rename(audit_path, rotated_path);
+    }
+    fd = open(audit_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+              0600);
+    if (fd < 0)
         return;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
+    if ((st.st_mode & 0777) != 0600)
+        (void)fchmod(fd, 0600);
+    f = fdopen(fd, "a");
+    if (!f) {
+        close(fd);
+        return;
+    }
     fprintf(f,
-            "%s session=%lu uid=%d gid=%d pid=%d schema=%u access=%s "
+            "%s session=%llu uid=%d gid=%d pid=%d schema=%u access=%s "
             "daemon=%u/%s "
             "method=%u result=%d payload=%u elapsed_ms=%ld desc=\"%s\"\n",
-            ts, session_id,
+            ts, (unsigned long long)session_id,
             conn ? (int)conn->peer_uid : -1,
             conn ? (int)conn->peer_gid : -1,
             conn ? (int)conn->peer_pid : -1,

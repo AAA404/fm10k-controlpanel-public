@@ -50,19 +50,44 @@ static u64 monotonic_seconds(void) {
     return (u64)now.tv_sec;
 }
 
+static int init_monotonic_cond(pthread_cond_t *cond) {
+#ifdef __APPLE__
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    int rc;
+
+    if (pthread_condattr_init(&attr) != 0)
+        return -1;
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0)
+        rc = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return rc;
+#endif
+}
+
 static void *l2d_refresh_main(void *arg) {
     l2d_refresh_worker *worker = arg;
 
     for (;;) {
-        struct timespec deadline;
         u64 target_generation;
 
         pthread_mutex_lock(&worker->lock);
         if (worker->running && !worker->requested) {
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += L2D_REFRESH_INTERVAL_SEC;
-            (void)pthread_cond_timedwait(&worker->cond, &worker->lock,
-                                         &deadline);
+#ifdef __APPLE__
+            struct timespec rel = { .tv_sec = L2D_REFRESH_INTERVAL_SEC,
+                                    .tv_nsec = 0 };
+            (void)pthread_cond_timedwait_relative_np(&worker->cond,
+                                                     &worker->lock, &rel);
+#else
+            struct timespec deadline;
+            if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+                deadline.tv_sec += L2D_REFRESH_INTERVAL_SEC;
+                (void)pthread_cond_timedwait(&worker->cond, &worker->lock,
+                                             &deadline);
+            }
+#endif
         }
         if (!worker->running) {
             pthread_mutex_unlock(&worker->lock);
@@ -122,8 +147,19 @@ static int l2d_on_init(void *ctx) {
         return -1;
     }
     memset(&g_refresh, 0, sizeof(g_refresh));
-    pthread_mutex_init(&g_refresh.lock, NULL);
-    pthread_cond_init(&g_refresh.cond, NULL);
+    if (pthread_mutex_init(&g_refresh.lock, NULL) != 0) {
+        igmp_snooping_shutdown();
+        l2_plan_stage_destroy(&g_plan_stage);
+        pthread_mutex_destroy(&g_l2d.lock);
+        return -1;
+    }
+    if (init_monotonic_cond(&g_refresh.cond) != 0) {
+        pthread_mutex_destroy(&g_refresh.lock);
+        igmp_snooping_shutdown();
+        l2_plan_stage_destroy(&g_plan_stage);
+        pthread_mutex_destroy(&g_l2d.lock);
+        return -1;
+    }
     g_refresh.running = true;
     if (pthread_create(&g_refresh.thread, NULL,
                        l2d_refresh_main, &g_refresh) != 0) {

@@ -33,3 +33,13 @@ def test_native_rpc_uses_one_authenticated_connection_per_request(monkeypatch):
     assert len(sessions) == 3
     assert all(session.closed and session.calls == 1 for session in sessions)
     assert backend.transport is None
+
+
+def test_session_module_is_loaded_once_and_cached(tmp_path):
+    from fm10k_controlpanel import netlab
+    script = tmp_path / "session.py"
+    script.write_text("LOADS = 1\nclass CliSession: pass\n", encoding="utf-8")
+    first = netlab._load_session_module(script)
+    script.write_text("LOADS = 2\nclass CliSession: pass\n", encoding="utf-8")
+    second = netlab._load_session_module(script)
+    assert first is second and first.LOADS == 1

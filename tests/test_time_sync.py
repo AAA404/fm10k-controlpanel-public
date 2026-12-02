@@ -178,3 +178,10 @@ def test_sensor_sampling_survives_clock_moving_backwards(tmp_path, monkeypatch):
         assert len(samples) == 2
     finally:
         service.close()
+
+
+def test_time_manager_write_config_creates_missing_parent_directory(tmp_path):
+    nested = tmp_path / "timesyncd.conf.d" / "99-panel.conf"
+    m = TimeManager(nested, tmp_path / "synchronized", lambda *a: "")
+    m.write_config(b"[Time]\nNTP=ntp.example.com\n")
+    assert nested.read_bytes() == b"[Time]\nNTP=ntp.example.com\n"

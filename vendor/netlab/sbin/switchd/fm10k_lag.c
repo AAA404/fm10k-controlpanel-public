@@ -203,7 +203,7 @@ int hal_fm10k_lag_qos_set(int sw, int lag_id, int trust, int priority) {
         .default_priority = (u32)priority, .default_switch_priority = (u32)priority,
         .source = FM_PORT_SWPRI_ISL_TAG, .dscp_preference = trust == HAL_QOS_TRUST_DSCP,
     };
-    if (trust != HAL_QOS_TRUST_NONE) target.source |= FM_PORT_SWPRI_VPRI1;
+    if (trust == HAL_QOS_TRUST_IEEE8021P) target.source |= FM_PORT_SWPRI_VPRI1;
     if (trust == HAL_QOS_TRUST_DSCP) target.source |= FM_PORT_SWPRI_DSCP;
     return hal_fm10k_lag_qos_restore(sw, lag_id, &target);
 }
@@ -226,7 +226,7 @@ int hal_fm10k_lag_qos_get(int sw, int lag_id, hal_qos_interface_entry *out) {
     else if (!current.dscp_preference && current.source == (FM_PORT_SWPRI_ISL_TAG | FM_PORT_SWPRI_VPRI1))
         out->trust_mode = HAL_QOS_TRUST_IEEE8021P;
     else if (current.dscp_preference &&
-             current.source == (FM_PORT_SWPRI_ISL_TAG | FM_PORT_SWPRI_VPRI1 | FM_PORT_SWPRI_DSCP))
+             current.source == (FM_PORT_SWPRI_ISL_TAG | FM_PORT_SWPRI_DSCP))
         out->trust_mode = HAL_QOS_TRUST_DSCP;
     return 0;
 }

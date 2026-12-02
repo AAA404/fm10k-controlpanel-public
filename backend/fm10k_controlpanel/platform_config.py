@@ -20,6 +20,33 @@ PORT_VALUE = re.compile(r"^api\.platform\.config\.switch\.0\.portIndex\.(\d+)\.(
 IES432_UNSUPPORTED_PROPERTIES = frozenset((
     "api.mailbox.ignoreMbxMacUpdates", "api.event.countLogicalPortEvents",
 ))
+# Internal switch scheduler reservations: portIndex 0 (PCIE=8, 10G from sil001 base)
+# plus the generated internal ports below (CPU PCIE=4 10G; TE0/TE1 stay 0 in public).
+INTERNAL_PORT0_SPEED_MBPS = 10000
+INTERNAL_PORTS = (
+    (25, "PCIE=0", 0),
+    (26, "PCIE=2", 0),
+    (27, "PCIE=4", 10000),
+    (28, "TE=0", 0),
+    (29, "TE=1", 0),
+)
+
+
+def internal_reserved_gbps(te_mbps: tuple[int, int] | list[int] | None = None) -> int:
+    """Compute total internal scheduler bandwidth reservation in Gb/s."""
+    non_te = INTERNAL_PORT0_SPEED_MBPS + sum(
+        speed for _, mapping, speed in INTERNAL_PORTS if not mapping.startswith("TE=")
+    )
+    if te_mbps is None:
+        te_total = sum(speed for _, mapping, speed in INTERNAL_PORTS if mapping.startswith("TE="))
+    else:
+        te_total = sum(max(0, int(speed)) for speed in te_mbps)
+    return (non_te + te_total) // 1000
+
+
+def rstp_path_cost(speed_gbps: int) -> int:
+    """IEEE 802.1w 32-bit default path cost (20,000,000 / speed_mbps)."""
+    return max(1, 20_000 // speed_gbps) if speed_gbps > 0 else 2000
 
 
 def sdk_mode(config, epl, lane):
@@ -93,8 +120,7 @@ def render_sdk_platform(base: str, config: SwitchConfiguration) -> str:
                     entry = default_polarity[0]
                 if entry:
                     add(physical["base"], f"lane.{lane}.{name}", *entry)
-    for port, mapping, speed in ((25, "PCIE=0", 0), (26, "PCIE=2", 0),
-                                  (27, "PCIE=4", 10000), (28, "TE=0", 0), (29, "TE=1", 0)):
+    for port, mapping, speed in INTERNAL_PORTS:
         add(port, "portMapping", "text", f'"LOG={port} {mapping}"')
         add(port, "speed", "int", speed)
     return "\n".join(lines) + "\n"
@@ -127,7 +153,10 @@ def render_netlab_profile(config: SwitchConfiguration, *, system_mac: str, seria
             lines.append(f"xcvr resource-id={resource} type=QSFP i2c-bus=switchI2C mux-index=0 "
                          f"mux-value={physical['mpo']} state-gpio-index=0 state-gpio-base={physical['mpo'] - 1}")
             number = physical["base"] + lane
-            speed = config.speed(number) * 1_000_000_000
+            speed_gbps = config.speed(number)
+            speed = speed_gbps * 1_000_000_000
+            group = next(g for g in config.groups if g.epl == epl)
+            cost = rstp_path_cost(speed_gbps or group.lane_speeds[lane])
             lines.append(
                 f"port name=et-0/0/{number - 1} interface-id={1000 + number} media=et fpc=0 pic=0 port={number - 1} "
                 f"switch-index=0 port-index={number} logical-port={number} front-panel-port={number} role=external "
@@ -135,7 +164,7 @@ def render_netlab_profile(config: SwitchConfiguration, *, system_mac: str, seria
                 f"capabilities=LAG,10G,25G,40G,100G hw-resource-id={resource} epl-port={epl} lane={lane} "
                 f"default-speed={speed} line-rate={speed} scheduler-speed={speed} "
                 "supported-speeds=10000000000,25000000000,40000000000,100000000000 "
-                "rstp-cost=4 flags=external,trunk,lldp-default,rstp,lacp")
+                f"rstp-cost={cost} flags=external,trunk,lldp-default,rstp,lacp")
     for number, name, pcie, role, speed in ((25, "pcie0", 0, "internal", 0),
                                            (26, "pcie2", 2, "internal", 0),
                                            (27, "cpu0", 4, "cpu-control", 10_000_000_000)):

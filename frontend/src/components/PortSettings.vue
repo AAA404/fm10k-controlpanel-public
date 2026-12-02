@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Settings2, X } from 'lucide-vue-next'
 import type { Configuration, PortGroup } from '../types'
-import { changeGroupMode, inactiveReferences, vlanDescription, vlanMembers } from '../portModes'
+import { changeGroupMode, inactiveReferences, parsePositiveIntList, vlanDescription, vlanMembers } from '../portModes'
 
 const props = defineProps<{ configuration: Configuration; appliedConfiguration: Configuration; portId: number; disabled?: boolean }>()
 const emit = defineEmits<{ close: []; 'update:portId': [port: number] }>()
@@ -19,6 +19,13 @@ const savedVlans = computed(() => group.value.split_vlan_backup || (restoring.va
 const commonVlans = computed(() => savedVlans.value?.length === 4 ? vlanMembers(savedVlans.value[0]!).filter(vid => savedVlans.value!.every(port => vlanMembers(port).includes(vid))) : [])
 const missingVlans = computed(() => savedVlans.value ? [...new Set(savedVlans.value.flatMap(vlanMembers))].filter(vid => !props.configuration.vlans.some(vlan => vlan.id === vid)).sort((a,b) => a-b) : [])
 const blockers = computed(() => inactiveReferences(props.configuration,group.value))
+const rateFloorInvalid = computed(() => [
+  selected.value.ingress_kbps,
+  selected.value.egress_kbps,
+  selected.value.storm.broadcast_kbps,
+  selected.value.storm.multicast_kbps,
+  selected.value.storm.unknown_unicast_kbps,
+].some(value => typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 22000))
 
 function setMode(event: Event) {
   if (props.disabled) return
@@ -26,8 +33,10 @@ function setMode(event: Event) {
   changeGroupMode(props.configuration,group.value,mode)
 }
 function tagged(event: Event) {
-  const value = (event.target as HTMLInputElement).value.trim()
-  selected.value.tagged_vlans = value ? value.split(/[,，\s]+/).map(Number) : []
+  const input = event.target as HTMLInputElement
+  const parsed = parsePositiveIntList(input.value)
+  selected.value.tagged_vlans = parsed
+  input.value = parsed.join(',')
 }
 function disableModule() {
   if (props.disabled) return
@@ -90,7 +99,7 @@ onBeforeUnmount(() => dialog.value?.close())
           <label class="check"><input v-model="selected.lldp" type="checkbox" />LLDP 收发</label><label class="check"><input v-model="selected.edge" type="checkbox" />RSTP 边缘端口</label><label class="check"><input v-model="selected.bpdu_guard" type="checkbox" />BPDU 保护</label><label class="check"><input v-model="selected.direct_receiver" type="checkbox" />明确为直连组播接收器</label>
           <label>RSTP 路径开销（0 自动）<input v-model.number="selected.path_cost" type="number" min="0" max="200000000" /></label><label>RSTP 端口优先级<input v-model.number="selected.port_priority" type="number" min="0" max="240" step="16" /></label>
         </div></section>
-        <section class="port-detail-section"><h3>限速与风暴抑制</h3><p class="footnote">单位 kbps；0 表示关闭。入口及风暴抑制非零值至少 22000，全卡共享 16 个控制器。</p><div class="form-grid"><label>入方向限速<input v-model.number="selected.ingress_kbps" type="number" min="0" /></label><label>出方向限速<input v-model.number="selected.egress_kbps" type="number" min="0" /></label><label>广播风暴抑制<input v-model.number="selected.storm.broadcast_kbps" type="number" min="0" /></label><label>组播风暴抑制<input v-model.number="selected.storm.multicast_kbps" type="number" min="0" /></label><label>未知单播风暴抑制<input v-model.number="selected.storm.unknown_unicast_kbps" type="number" min="0" /></label></div></section>
+        <section class="port-detail-section"><h3>限速与风暴抑制</h3><p class="footnote">单位 kbps；0 表示关闭。入/出方向限速及风暴抑制非零值至少 22000（最高 100000000）；入口限速与三类风暴抑制全卡共享 16 个控制器。</p><p v-if="rateFloorInvalid" class="alert warning" role="alert">入/出方向限速与风暴抑制启用时须至少为 22000 kbps（0 表示关闭）。</p><div class="form-grid"><label>入方向限速<input v-model.number="selected.ingress_kbps" type="number" min="0" max="100000000" placeholder="0 或 ≥ 22000" /></label><label>出方向限速<input v-model.number="selected.egress_kbps" type="number" min="0" max="100000000" placeholder="0 或 ≥ 22000" /></label><label>广播风暴抑制<input v-model.number="selected.storm.broadcast_kbps" type="number" min="0" max="100000000" placeholder="0 或 ≥ 22000" /></label><label>组播风暴抑制<input v-model.number="selected.storm.multicast_kbps" type="number" min="0" max="100000000" placeholder="0 或 ≥ 22000" /></label><label>未知单播风暴抑制<input v-model.number="selected.storm.unknown_unicast_kbps" type="number" min="0" max="100000000" placeholder="0 或 ≥ 22000" /></label></div></section>
         <section class="port-detail-section"><h3>OBT {{ module }} 模块操作</h3><button class="secondary" @click="disableModule">关闭此 OBT 的所有端口（暂存）</button></section>
       </fieldset>
     </div>

@@ -8,13 +8,15 @@ import os
 from pathlib import Path
 import pwd
 import secrets
+import shutil
 import socket
 import stat
 import struct
+import subprocess
 import time
 
-from .installation import (Paths, atomic_write, installed_metadata, operation_lock, rollback,
-                           run, save, start_services, upgrade)
+from .installation import (Paths, atomic_write, installed_metadata, operation_lock, prune_artifacts,
+                           rollback, run, save, start_services, upgrade)
 from .release import (GitHubReleases, MANIFEST_NAME, REPOSITORY, ReleaseError, extract_bundle,
                       load_json, sha256, validate_manifest, version_tuple, verify_asset)
 from .updates import UpdateError, receive_json
@@ -82,17 +84,17 @@ class UpdateManager:
         state = self.state()
         if state["state"] in BUSY:
             raise UpdateError("更新或恢复正在进行，请等待当前任务结束。")
-        state.update(candidate=None, checked_at=self.clock())
-        self.write_state(state)
         try:
             candidate = self.client_factory().latest()
             if candidate["manifest"]["sdk_manifest_sha256"] != installed["sdk_manifest_sha256"]:
                 raise ReleaseError("release requires different SDK inputs; use an offline migration")
             available = version_tuple(candidate["manifest"]["version"]) > version_tuple(installed["version"])
-            state.update(state="available" if available else "up_to_date", candidate=candidate if available else None,
+            state.update(state="available" if available else "up_to_date",
+                         candidate=candidate if available else None,
+                         checked_at=self.clock(),
                          message="发现可用稳定版本。安装会重启交换服务并短暂中断数据转发。" if available else "当前已经是最新兼容版本。")
         except (OSError, ValueError) as error:
-            state.update(state="check_failed", message=str(error))
+            state.update(state="check_failed", candidate=None, checked_at=self.clock(), message=str(error))
         self.write_state(state)
         return self.status()
 
@@ -115,9 +117,14 @@ class UpdateManager:
         lock_writes(self.paths, job["id"])
         try:
             self.runner("systemctl", "start", "--no-block", "fm10k-update-worker.service", timeout=10)
-        except Exception:
+        except (TimeoutError, subprocess.TimeoutExpired):
             state["message"] = "任务已保存但启动响应未确认；请检查更新服务状态，不要重复提交。"
             self.write_state(state)
+        except Exception as error:
+            job.update(state="failed", updated_at=self.clock())
+            state.update(state="failed", job=job, message=f"更新服务启动失败，已解除维护锁定：{error}")
+            self.write_state(state)
+            self.paths.marker.unlink(missing_ok=True)
         return self.status()
 
     def handle(self, request):
@@ -226,8 +233,13 @@ class UpdateManager:
                     self.progress("failed", "更新未完成；请检查本地服务日志后重新检查版本。")
                 raise
             finally:
-                if self.state()["state"] != "recovery_required":
+                final_state = self.state()["state"]
+                if final_state != "recovery_required":
                     self.paths.marker.unlink(missing_ok=True)
+                    try:
+                        prune_artifacts(self.paths)
+                    except OSError:
+                        pass
 
 
 def main():

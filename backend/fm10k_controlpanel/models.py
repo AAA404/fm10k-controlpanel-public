@@ -103,11 +103,12 @@ class PortConfig(Model):
     ingress_kbps: int = Field(default=0, ge=0, le=100_000_000)
     egress_kbps: int = Field(default=0, ge=0, le=100_000_000)
 
-    @field_validator("ingress_kbps")
+    @field_validator("ingress_kbps", "egress_kbps")
     @classmethod
-    def ingress_hardware_minimum(cls, value: int) -> int:
+    def rate_hardware_minimum(cls, value: int, info) -> int:
         if 0 < value < STORM_MIN_RATE_KBPS:
-            raise ValueError("入口限速须为 0（关闭）或至少 22000 kbps")
+            label = "入口限速" if info.field_name == "ingress_kbps" else "出口限速"
+            raise ValueError(f"{label}须为 0（关闭）或至少 22000 kbps")
         return value
 
     @model_validator(mode="after")
@@ -291,12 +292,14 @@ class SwitchConfiguration(Model):
         p = self.ports[port]
         if p.enabled: refs.append("管理启用")
         if p.pvid is not None or p.tagged_vlans: refs.append("VLAN")
-        if p.edge or p.bpdu_guard or p.path_cost: refs.append("RSTP")
+        if p.mtu != 1518: refs.append("MTU")
+        if not p.lldp: refs.append("LLDP")
+        if p.edge or p.bpdu_guard or p.path_cost or p.port_priority != 128: refs.append("RSTP")
         if p.ingress_kbps or p.egress_kbps or any(p.storm.model_dump().values()): refs.append("流量策略")
         refs += [lag.name for lag in self.lags if port in lag.members]
         if any(entry.port == port for entry in self.static_macs): refs.append("静态 MAC")
         if self.mirror.enabled and port in (self.mirror.source, self.mirror.destination): refs.append("镜像")
-        if port in self.igmp.router_ports or port in self.igmp.fast_leave_ports or any(port in g.ports for g in self.igmp.static_groups): refs.append("IGMP")
+        if p.direct_receiver or port in self.igmp.router_ports or port in self.igmp.fast_leave_ports or any(port in g.ports for g in self.igmp.static_groups): refs.append("IGMP")
         return refs
 
     @model_validator(mode="after")
@@ -339,6 +342,8 @@ class SwitchConfiguration(Model):
                          tuple(sorted(self.ports[p].tagged_vlans)), self.ports[p].ingress_filtering) for p in lag.members}
             if len(profiles) != 1:
                 raise ValueError(f"{lag.name} 成员的速率、MTU、VLAN 和入口过滤必须一致")
+            if any(self.ports[p].edge or self.ports[p].bpdu_guard or self.ports[p].path_cost != 0 or self.ports[p].port_priority != 128 for p in lag.members):
+                raise ValueError(f"{lag.name} 成员不支持单独配置 RSTP 边缘、BPDU 保护、路径开销或端口优先级")
         from .roce import configuration_issues
         roce_errors = configuration_issues(self)
         if roce_errors:
@@ -361,6 +366,8 @@ class SwitchConfiguration(Model):
             raise ValueError("IGMP 引用不存在的 VLAN")
         if (set(self.igmp.router_ports) | set(self.igmp.fast_leave_ports)) - active:
             raise ValueError("IGMP 引用无效端口")
+        if (set(self.igmp.router_ports) | set(self.igmp.fast_leave_ports)) & members:
+            raise ValueError("IGMP 路由器/fast-leave 端口不能是 LAG 成员")
         snooped_vlans = set(self.igmp.vlans) | {g.vlan for g in self.igmp.static_groups}
         for port in {*self.igmp.router_ports, *self.igmp.fast_leave_ports}:
             if not snooped_vlans.intersection({self.ports[port].pvid, *self.ports[port].tagged_vlans}):
@@ -378,6 +385,8 @@ class SwitchConfiguration(Model):
             group_keys.add(key)
             if group.vlan not in vids or set(group.ports) - active:
                 raise ValueError("静态组播引用无效 VLAN/端口")
+            if set(group.ports) & members:
+                raise ValueError("静态组播成员端口不能是 LAG 成员")
             if any(group.vlan not in {self.ports[p].pvid, *self.ports[p].tagged_vlans} for p in group.ports):
                 raise ValueError("组播成员端口必须属于相应 VLAN")
             mac_key = (group.vlan, int(ipaddress.IPv4Address(group.address)) & 0x7fffff)

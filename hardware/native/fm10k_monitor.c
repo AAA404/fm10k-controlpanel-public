@@ -27,16 +27,37 @@ static bool fresh(const fm10k_measurement *m, uint64_t now) {
 static const char *quality(const fm10k_measurement *m, uint64_t now) {
     return fresh(m, now) ? "valid" : m->available ? "stale" : "unavailable";
 }
-static bool optical_identity_qualified(const fm10k_monitor *s, int i) {
-    if (!s->identity_valid[i]) return false;
+/* Verified FCI/Amphenol LEAP OBT revisions whose CXP-like page 0/1 RX power
+ * register map and byte alignment have been confirmed on hardware.
+ * Mechanical drawings (e.g. 10124588-3Y0) and product briefs do not define
+ * per-revision EEPROM layouts, and 10124588-211 exhibits a 1-byte EEPROM
+ * offset on earlier boards, so unverified part numbers stay fail-closed. */
+static const char *const k_qualified_obt_parts[] = {
+    "10124588-24A",
+};
+
+static const char *optical_qualification_reason(const fm10k_monitor *s, int i) {
+    if (!s->identity_valid[i])
+        return "identity_unavailable";
     const uint8_t *raw = s->identity[i];
     unsigned sum = 0;
-    for (int n = 0; n < 95; ++n) sum += raw[n];
-    /* LEAP's manufacturer documentation specifies a CXP-like map. Only
-     * the identified FCI module is qualified, never arbitrary QSFP DOM. */
-    return (sum & 255) == raw[95] &&
-        memcmp(raw + 24, "FCI MergeOptics ", 16) == 0 &&
-        memcmp(raw + 43, "10124588-24A", 12) == 0;
+    for (int n = 0; n < 95; ++n)
+        sum += raw[n];
+    if ((sum & 255) != raw[95])
+        return "identity_checksum_failed";
+    if (memcmp(raw + 24, "FCI MergeOptics ", 16) != 0)
+        return "unsupported_vendor";
+    for (size_t k = 0;
+         k < sizeof(k_qualified_obt_parts) / sizeof(k_qualified_obt_parts[0]);
+         ++k) {
+        if (memcmp(raw + 43, k_qualified_obt_parts[k], 12) == 0)
+            return "qualified";
+    }
+    return "unqualified_part_number";
+}
+
+static bool optical_identity_qualified(const fm10k_monitor *s, int i) {
+    return strcmp(optical_qualification_reason(s, i), "qualified") == 0;
 }
 void fm10k_monitor_init(fm10k_monitor *s, fm10k_bus *bus) {
     memset(s, 0, sizeof(*s));
@@ -330,7 +351,8 @@ int fm10k_monitor_format(const fm10k_monitor *s, uint64_t now, double wall,
         }
         append(out, size, &at, "\"identity_page0_128_223_hex\":\"%s\",\"identity_checksum_ok\":%s,",
                identity_hex, s->identity_valid[i] && (identity_sum & 255) == s->identity[i][95] ? "true" : "false");
-        bool qualified = optical_identity_qualified(s, i);
+        const char *qual_reason = optical_qualification_reason(s, i);
+        bool qualified = strcmp(qual_reason, "qualified") == 0;
         bool average = qualified && (s->identity[i][12] & 0x30) == 0x30;
         bool identity_current = s->identity_fresh[i] && now >= s->identity_sample_ms[i] &&
                                 now - s->identity_sample_ms[i] < 120000;
@@ -338,9 +360,10 @@ int fm10k_monitor_format(const fm10k_monitor *s, uint64_t now, double wall,
         const char *power_quality = !qualified ? "unqualified" : !average ? "unsupported_format" :
             !identity_current ? "stale" : s->rx_power_not_ready[i] ? "not_ready" : quality(power, now);
         append(out, size, &at, "\"tx_power\":null,\"tx_power_quality\":\"%s\","
-            "\"rx_power_quality\":\"%s\",\"rx_power_sampled_at\":%.6f,\"rx_power\":",
+            "\"rx_power_quality\":\"%s\",\"rx_power_qualification_reason\":\"%s\","
+            "\"rx_power_sampled_at\":%.6f,\"rx_power\":",
             !qualified ? "unqualified" : (s->identity[i][12] & 0x40) ? "not_exposed" : "unsupported",
-            power_quality, power->sampled_at);
+            power_quality, qual_reason, power->sampled_at);
         if (!average || !power->available) append(out, size, &at, "null");
         else {
             append(out, size, &at, "[");

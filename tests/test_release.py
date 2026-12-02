@@ -193,3 +193,21 @@ def test_github_manifest_digest_is_verified():
     release["assets"][0]["digest"] = "sha256:" + "0" * 64
     with pytest.raises(ReleaseError, match="manifest asset digest"):
         GitHubReleases(opener=Opener([json_bytes(release), raw])).latest()
+
+
+def test_github_latest_enforces_bounded_check_timeout_budget(monkeypatch):
+    release, raw = github_data()
+    timeouts = []
+    class RecordingOpener(Opener):
+        def open(self, request, timeout):
+            timeouts.append(timeout)
+            return super().open(request, timeout)
+    opener = RecordingOpener([json_bytes(release), raw])
+    GitHubReleases(opener=opener).latest()
+    assert len(timeouts) == 2 and all(0 < t <= 4.0 for t in timeouts)
+
+    # Exhausting the 26s shared deadline aborts immediately instead of exceeding helper RuntimeMaxSec.
+    ticks = iter([0.0, 26.0])
+    monkeypatch.setattr("fm10k_controlpanel.release.time.monotonic", lambda: next(ticks))
+    with pytest.raises(ReleaseError, match="GitHub connection failed"):
+        GitHubReleases(opener=RecordingOpener([json_bytes(release), raw])).latest()

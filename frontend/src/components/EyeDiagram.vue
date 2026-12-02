@@ -94,28 +94,54 @@ function loadExisting() {
   if(timer)clearTimeout(timer)
   void poll(++generation)
 }
+function createRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID().replaceAll('-', '')
+  }
+  const bytes = new Uint8Array(16)
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
 async function start() {
   if(props.disabled || busy.value || active(snapshot.value)) return
-  tracking.value=true
   const token=++generation
   if(timer)clearTimeout(timer)
   const options=preset.value==='quick'?{x_resolution:16,y_step:4,dwell_bits:100000}:
     preset.value==='dense'?{x_resolution:64,y_step:1,dwell_bits:10000000}:{x_resolution:64,y_step:2,dwell_bits:1000000}
   busy.value=true;error.value=''
   try {
-    const s=await api<EyeScan>(`/optics/ports/${props.port}/eye`,{lane:props.lane,signal_source:signalSource.value,request_id:crypto.randomUUID().replaceAll('-',''),...options})
+    const s=await api<EyeScan>(`/optics/ports/${props.port}/eye`,{lane:props.lane,signal_source:signalSource.value,request_id:createRequestId(),...options})
     if(token!==generation || disposed) return
+    tracking.value=true
     snapshot.value=s;point.value=null;await nextTick();draw()
+    if(needsPoll(s)) timer=setTimeout(()=>poll(token),500)
   } catch(e){if(token===generation) error.value=e instanceof Error?e.message:String(e)}
-  finally{if(token===generation){busy.value=false;timer=setTimeout(()=>poll(token),500)}}
+  finally{if(token===generation) busy.value=false}
 }
 async function cancel() {
   const s=current.value;if(!s?.id)return
   const token=++generation;if(timer)clearTimeout(timer)
   busy.value=true
-  try {const value=await api<EyeScan>(`/optics/eyes/${s.id}/cancel`,{});if(token===generation)snapshot.value=value}
-  catch(e){if(token===generation)error.value=e instanceof Error?e.message:String(e)}
-  finally{if(token===generation){busy.value=false;timer=setTimeout(()=>poll(token),500)}}
+  try {
+    const value=await api<EyeScan>(`/optics/eyes/${s.id}/cancel`,{})
+    if(token===generation && !disposed) {
+      snapshot.value=value
+      if(needsPoll(value)) timer=setTimeout(()=>poll(token),500)
+    }
+  }
+  catch(e){
+    if(token===generation && !disposed) {
+      error.value=e instanceof Error?e.message:String(e)
+      if(needsPoll(snapshot.value)) timer=setTimeout(()=>poll(token),500)
+    }
+  }
+  finally{if(token===generation) busy.value=false}
 }
 function expand() {dialog.value?.showModal();draw();largeCanvas.value?.focus()}
 function save(blob:Blob,name:string) {const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}

@@ -1,7 +1,7 @@
 [Unit]
 Description=FM10840 checkpointed native and Web release updater
-After=network-online.target
-Wants=network-online.target
+After=local-fs.target
+Before=fm10k-switch.target fm10k-switchd.service fm10k-panel.service
 
 [Service]
 Type=oneshot

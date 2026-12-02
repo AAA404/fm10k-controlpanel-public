@@ -172,3 +172,24 @@ def test_boot_worker_exposes_only_marker_to_web_despite_private_umask(tmp_path):
         os.umask(previous)
     assert paths.marker.parent.stat().st_mode & 0o777 == 0o755
     assert paths.marker.stat().st_mode & 0o777 == 0o644
+
+
+def test_abrupted_check_preserves_candidate_and_definitive_start_failure_releases_lock(manager):
+    updater, candidate, _ = manager
+    updater.check()
+    assert updater.state()["candidate"] is not None
+
+    def interrupted():
+        raise KeyboardInterrupt("simulated RuntimeMaxSec kill")
+    updater.client_factory = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        updater.check()
+    # Disk state was not prematurely wiped before check completed.
+    assert updater.state()["candidate"] is not None
+
+    def failed_start(*_args, **_kwargs):
+        raise ReleaseError("systemctl failed: unit not found")
+    updater.runner = failed_start
+    result = updater.handle(request(candidate))
+    assert result["state"] == "failed"
+    assert not updater.paths.marker.exists()

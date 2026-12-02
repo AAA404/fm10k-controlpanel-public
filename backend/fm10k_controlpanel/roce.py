@@ -55,11 +55,14 @@ def headroom_bytes(speed_gbps: int, l2_mtu: int, cable_m: int, response_ns: int)
 
 
 def buffer_budget(max_l2_mtu: int, cardinal_ports: int = MAX_CARDINAL_PORTS) -> dict:
+    # Matches FM_MTU_LIST (FM10000_MTU_TABLE[0..7]) programmed to max(FM_PORT_MAX_FRAME_SIZE)
+    # where hal_port_mtu_to_max_frame(mtu) = (mtu + 22 + 3) & ~3 = (mtu + 25) & ~3.
     frame = (max_l2_mtu + 25) & ~3
     partition = ((MEMORY_SEGMENTS - RESERVED_SEGMENTS) // 2) * SEGMENT
     overshoot = ((cardinal_ports * frame + SEGMENT - 1) // SEGMENT) * SEGMENT
     available = partition - overshoot - cardinal_ports * PAUSE_BUFFER_BYTES
     return {"pause_buffer_bytes": PAUSE_BUFFER_BYTES, "cardinal_ports": cardinal_ports,
+            "max_frame_bytes": frame, "overshoot_bytes": overshoot,
             "lossless_partition_bytes": partition, "remaining_bytes": available,
             "valid": 0 < cardinal_ports <= MAX_CARDINAL_PORTS and available > SEGMENT}
 
@@ -194,7 +197,7 @@ def decode_operational(parts: dict, configuration, revision: int) -> dict:
                       "link": counter.get("link", "unknown") if valid_state else "unknown",
                       "state_quality": "valid" if valid_state else "unavailable",
                       "counter_quality": "valid" if valid_counter and all(v is not None for v in stats.values()) else "unavailable",
-                      "rx_class_mask": rx, "tx_class_mask": tx,
+                      "rx_class_mask": rx, "rx_class_mask_hardware": hw_rx, "tx_class_mask": tx,
                       "pc3_smp": number(node.get("pc3-smp")),
                       "tc3_usage_bytes": number(node.get("tc3-usage")),
                       "rx_smp0_usage_bytes": number(node.get("rx-smp0-usage")),
@@ -207,6 +210,12 @@ def decode_operational(parts: dict, configuration, revision: int) -> dict:
         from .dcbx import decode
         dcbx = decode(parts["dcbx"], configuration, {p["port"]: p["link"] for p in ports})
     matches = matches and dcbx["configuration_matches"]
+    shared_wm = [dict(p.attrib) for p in watermarks.findall("shared-memory")]
+    smp1_wm = next((item for item in shared_wm if item.get("id") == "1"), None)
+    budget = buffer_budget(max(p.mtu for p in configuration.ports.values()))
+    if smp1_wm is not None:
+        budget["operational_shared_pause_on_bytes"] = number(smp1_wm.get("pause-on-wm"))
+        budget["operational_shared_pause_off_bytes"] = number(smp1_wm.get("pause-off-wm"))
     return {"revision": revision, "sampled_at": time.time(), "quality": "valid",
             "sample_generation": number(parts["ports"].get("generation")),
             "configuration_applied": bool(matches and (not selected or ready)),
@@ -217,11 +226,11 @@ def decode_operational(parts: dict, configuration, revision: int) -> dict:
             "cnp_queue": {"enabled": dscp_enabled, "dscp": roce.cnp_dscp, "priority": CNP_PRIORITY, "traffic_class": CNP_TC, "pfc": False, "scheduler": "strict"},
             "tc_smp_map": [mapping[tc] for tc in range(8)], "ports": ports,
             "smp_usage_bytes": [number(flow.get(f"smp{smp}-usage")) for smp in range(2)],
-            "shared_watermarks": [dict(p.attrib) for p in watermarks.findall("shared-memory")],
+            "shared_watermarks": shared_wm,
             "watermarks": [{"port": number(p.get("port")), "partitions": [dict(q.attrib) for q in p.findall("memory-partition")],
                             "traffic_classes": [dict(q.attrib) for q in p.findall("traffic-class")]}
                            for p in watermarks.findall("interface")],
-            "budget": buffer_budget(max(p.mtu for p in configuration.ports.values()))}
+            "budget": budget}
 
 
 def capabilities():
@@ -361,7 +370,8 @@ def preflight(raw):
         if config.qos.roce.dcbx == "ieee":
             suggest("lldp.enabled", config.lldp.enabled, True, "启用 LLDP 以交换 DCBX 通告")
         if any(i["path"] == "qos.trust" for i in issues):
-            suggest("qos.trust", config.qos.trust, "none", "全局不信任；仅参与端口信任 PCP")
+            suggest("qos.trust", config.qos.trust, "none",
+                    "全局不信任；仅参与端口信任 DSCP" if config.qos.roce.classification == "dscp" else "全局不信任；仅参与端口信任 PCP")
     common = set.intersection(*(port_vlans(config.ports[n], config.qos.roce.classification) for n in selected)) if selected else set()
     warnings = ["缓冲与映射变更可能影响全芯片，最终以配置预览和原生校验为准。"]
     if len({config.ports[n].mtu for n in selected}) > 1:

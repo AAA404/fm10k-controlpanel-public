@@ -40,6 +40,15 @@ def test_change_account_rotates_current_session_and_revokes_others(client, tmp_p
     assert "administrator_updated" in persisted
 
 
+def test_password_rotation_removes_initial_admin_file(tmp_path):
+    initial = tmp_path / "initial-admin.json"
+    initial.write_text('{"username":"admin","password":"' + OLD + '"}')
+    auth = Auth(tmp_path)
+    token, _ = auth.setup(Credentials(username="admin", password=OLD))
+    auth.update_administrator(token, AdministratorUpdate(username="admin", current_password=OLD, new_password=NEW, confirm_password=NEW), "local")
+    assert not initial.exists()
+
+
 def test_username_only_change_keeps_password_and_rejects_wrong_current(client, tmp_path):
     before = (tmp_path / "accounts.json").read_bytes()
     body = {"username":"renamed", "current_password":"incorrect"}

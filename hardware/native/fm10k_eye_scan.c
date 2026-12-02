@@ -208,7 +208,7 @@ void fm10k_eye_tick(fm10k_eye_scan *s) {
         begin_gather(s, 0xb000 | ((unsigned)phase & 0x7ff), now);
         return;
     }
-    if (now - s->column_ms > 15000) { finish(s, EYE_FAILED, "column_timeout"); return; }
+    if (now < s->column_ms || now - s->column_ms > 15000) { finish(s, EYE_FAILED, "column_timeout"); return; }
     unsigned points = s->priming ? 1 : s->y_points;
     for (unsigned blocks = 0; s->row < points && blocks < 32; ++blocks) {
         uint32_t available, pair1, pair2;
@@ -233,7 +233,8 @@ void fm10k_eye_tick(fm10k_eye_scan *s) {
             ++s->row;
         }
         s->read_index = available + 1;
-        if (s->io.now(s->io.context) - now >= 8) return;
+        uint64_t step_now = s->io.now(s->io.context);
+        if (step_now < now || step_now - now >= 8) return;
     }
     if (s->row == points) {
         uint32_t ack;
@@ -290,7 +291,7 @@ int fm10k_eye_format(const fm10k_eye_scan *s, unsigned column, char *out, size_t
         s->id, fm10k_eye_active(s) && s->cancel_requested ? "cancelling" : states[s->state],
         s->target.port,s->target.epl,s->target.lane,s->target.speed_mbps,
         s->x_points,s->y_points,s->x_resolution,s->x_step,s->y_step,s->dwell_bits,s->columns_done,column,
-        s->started_at,(unsigned long long)(s->updated_ms-s->started_ms),s->restored?"true":"false",
+        s->started_at,(unsigned long long)(s->updated_ms >= s->started_ms ? s->updated_ms - s->started_ms : 0),s->restored?"true":"false",
         s->restore_failed?"true":"false",s->error,s->failure_reason,s->target.firmware,s->target.master_firmware,
         s->target.protocol,s->target.phase_multiplier,s->target.compare_mode,s->phase_center,
         s->target.internal_loopback?"internal_prbs31_loopback":"external",

@@ -70,10 +70,12 @@ const runtime = computed(() => {
 const rows = computed(() => check.value?.ports || [])
 const groups = computed(() => [...new Set(rows.value.map(p => `OBT${p.obt} · EPL${p.epl}`))])
 const vlan = ref<number|null>(null)
+const addVlanNote = ref('')
+watch(vlan, () => { addVlanNote.value = '' })
 const chosenSuggestions = ref<string[]>([])
 watch(() => check.value, () => { chosenSuggestions.value = [] })
-function start() { if (wizard.value) { tab.value = '配置'; return }; wizard.value = clone(props.configuration); wizard.value.qos.roce.enabled = true; step.value = 1; tab.value = '配置' }
-function cancel() { wizard.value = null; step.value = 0 }
+function start() { if (wizard.value) { tab.value = '配置'; return }; wizard.value = clone(props.configuration); wizard.value.qos.roce.enabled = true; step.value = 1; tab.value = '配置'; addVlanNote.value = '' }
+function cancel() { wizard.value = null; step.value = 0; addVlanNote.value = '' }
 watch(() => props.revision, () => { cancel() })
 function finish() {
   if (!checked.value || !check.value?.valid || props.disabled || !wizard.value) return
@@ -101,10 +103,19 @@ function applySuggestions() {
 }
 function addVlan() {
   if (vlan.value == null || !working.value.vlans.some(v => v.id === vlan.value)) return
+  const skippedPvid: number[] = []
   for (const n of roce.value.ports) {
     const p = working.value.ports[n]!
-    p.vlan_mode = 'trunk'; p.tagged_vlans = [...new Set([...p.tagged_vlans, vlan.value])].sort((a,b)=>a-b)
+    if (p.pvid === vlan.value) {
+      skippedPvid.push(n)
+      continue
+    }
+    p.vlan_mode = 'trunk'
+    p.tagged_vlans = [...new Set([...p.tagged_vlans, vlan.value])].sort((a,b)=>a-b)
   }
+  addVlanNote.value = skippedPvid.length
+    ? `${skippedPvid.map(n => 'P' + n).join('、')} 的 PVID 已是 VLAN ${vlan.value}，保持 Untagged 未重复加入 Tagged VLAN。`
+    : ''
 }
 function discard() { if (props.applied) Object.assign(props.configuration, clone(props.applied)); cancel() }
 function exportDiagnostic() {
@@ -120,6 +131,8 @@ function exportDiagnostic() {
 }
 const show = (value:unknown) => value == null ? '不可用' : String(value)
 const bytes = (value:number|null|undefined) => value == null ? '不可用' : `${(value/1024).toFixed(1)} KiB`
+const hexMask = (value:number|null|undefined) => value == null ? '不可用' : `0x${value.toString(16).toUpperCase()}`
+const pc3SmpLabel = (value:number|null|undefined) => value == null ? '不可用' : value === 1 ? 'SMP1 (1)' : value === 2 ? '关闭 (2)' : `SMP${value} (${value})`
 const link = (port:number) => props.ports.find(p=>p.id===port)?.link || '未知'
 const selectedRows = computed(() => rows.value.filter(p=>roce.value.ports.includes(p.port)))
 const watchdogLabel = (phase:string) => ({disabled:'已关闭',observing:'监测中',suspect:'疑似停滞',recovering:'正在解除暂停',cooldown:'冷却中',suspended:'监测暂停','restore-failed':'掩码恢复失败',unavailable:'不可用'}[phase] || '未知')
@@ -174,7 +187,8 @@ const dcbxLabel = (state:string) => ({matched:'通告一致',disabled:'已关闭
           <div v-if="roce.dcbx==='ieee'" class="definition-row"><span>ETS 带宽分配</span><span>{{ checked ? check?.dcbx_policy?.bandwidth.map((v,i)=>`TC${i} ${v}%`).join(' / ') : '待检查' }}<small>按通用 QoS 权重分配为整数百分比；通告与实际调度保持一致，TC7 为 CNP 严格优先级时不分配 ETS 保证带宽。</small></span></div>
           <div class="definition-row"><span>{{ roce.classification==='dscp' ? '共同业务 VLAN（可使用 Access）' : '共同 Tagged VLAN' }}</span><span>{{ checked ? check?.common_vlans?.join('、') || '无' : '待检查' }}</span></div>
           <div class="inline-form"><label>加入现有业务 VLAN<select v-model="vlan"><option :value="null">选择已有 VLAN</option><option v-for="v in working.vlans" :key="v.id" :value="v.id">{{ v.id }} · {{ v.name }}</option></select></label><button class="secondary" :disabled="vlan===null || !roce.ports.length" @click="addVlan">为所选端口加入 Tagged VLAN</button></div>
-          <p class="footnote">此操作将所选端口改为 Trunk、增加指定标签 VLAN，并保留原有 PVID 和标签成员；不修改 MTU。没有合适 VLAN 时先在 VLAN 页面创建。</p>
+          <p v-if="addVlanNote" class="alert warning" role="status">{{ addVlanNote }}</p>
+          <p class="footnote">此操作将所选端口改为 Trunk、增加指定标签 VLAN，并保留原有 PVID 和标签成员（已将该 VLAN 作为 PVID 的端口保持 Untagged，不重复加入 Tagged）；不修改 MTU。没有合适 VLAN 时先在 VLAN 页面创建。</p>
           <details class="subsection"><summary>高级参数与缓冲预算</summary><div class="form-grid"><label>最长线缆（米）<input v-model.number="roce.cable_length_m" type="number" :min="capabilities?.cable_length_m.min ?? 0" :max="capabilities?.cable_length_m.max ?? 100" /></label><label>对端暂停响应上限（纳秒）<input v-model.number="roce.response_time_ns" type="number" :min="capabilities?.response_time_ns.min ?? 500" :max="capabilities?.response_time_ns.max ?? 10000" /></label></div><p class="footnote">预算输入需通过实际拥塞测试验证；系统按速率、MTU 与传播时间计算，最终由原生层核验。</p>
             <div v-if="checked" class="table-wrap"><table><thead><tr><th>端口</th><th>所需 headroom</th><th>已配置容量</th></tr></thead><tbody><tr v-for="p in selectedRows" :key="p.port"><td>P{{ p.port }}</td><td>{{ bytes(p.headroom_bytes) }}</td><td>{{ bytes(p.capacity_bytes) }}</td></tr></tbody></table></div>
             <p v-if="checked && check?.budget" class="body-copy">全芯片无损分区 {{ bytes(check.budget.lossless_partition_bytes) }} · 保守预算剩余 {{ bytes(check.budget.remaining_bytes) }}</p>
@@ -198,9 +212,9 @@ const dcbxLabel = (state:string) => ({matched:'通告一致',disabled:'已关闭
     </section>
 
     <template v-if="tab==='诊断'">
-      <section class="card"><div class="card-heading"><div><h2>端口流控与拥塞</h2><p>累计值为端口级计数，非逐优先级统计。零值不代表无损验收通过。</p></div><button class="secondary" @click="exportDiagnostic">导出诊断 JSON</button></div>
+      <section class="card"><div class="card-heading"><div><h2>端口流控与拥塞</h2><p>累计值为端口级计数，非逐优先级统计。零值不代表无损验收通过。收到 802.3x 普通 Pause 帧仍会暂停 TC3，并会重置 PFC watchdog 停滞计时。</p></div><button class="secondary" @click="exportDiagnostic">导出诊断 JSON</button></div>
         <p v-if="!validSample" class="alert">当前样本未确认或已过期，下方旧读数仅供参考，请刷新硬件状态。</p>
-        <div class="table-wrap"><table><thead><tr><th>端口</th><th>链路 / 数据质量</th><th>PFC 接收</th><th>PFC 发送</th><th>入口拥塞丢弃</th><th>出口拥塞丢弃</th><th>TC3 占用</th><th>优先级 3 剩余暂停量</th><th>CNP TC7 占用</th></tr></thead><tbody><tr v-for="p in (!failed ? operational?.ports : [])" :key="p.port"><td>P{{ p.port }}{{ p.selected ? ' · RoCE' : '' }}</td><td>{{ p.link }}<small>{{ p.quality==='valid' ? '有效' : '未确认' }}</small></td><td>{{ show(p.counters?.rx_pfc_packets) }}</td><td>{{ show(p.counters?.tx_pfc_packets) }}</td><td>{{ show(p.counters?.rx_congestion_drops) }}</td><td>{{ show(p.counters?.tx_congestion_drops) }}</td><td>{{ bytes(p.tc3_usage_bytes) }}</td><td>{{ p.pause?.quality==='valid' ? show(p.pause.rx_quanta?.[3]) + ' quanta' : '不可用' }}</td><td>{{ bytes(p.cnp_usage_bytes) }}</td></tr><tr v-if="failed || !operational?.ports.length"><td colspan="9">暂无有效端口读数</td></tr></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>端口</th><th>链路 / 数据质量</th><th>PFC 接收</th><th>PFC 发送</th><th>802.3x Pause 接收</th><th>802.3x Pause 发送</th><th>入口拥塞丢弃</th><th>出口拥塞丢弃</th><th>TC3 占用</th><th>优先级 3 剩余暂停量</th><th>发送暂停 SMP 掩码</th><th>PC3 → SMP</th><th>硬件 RX 暂停掩码</th><th>CNP TC7 占用</th></tr></thead><tbody><tr v-for="p in (!failed ? operational?.ports : [])" :key="p.port"><td>P{{ p.port }}{{ p.selected ? ' · RoCE' : '' }}</td><td>{{ p.link }}<small>{{ p.quality==='valid' ? '有效' : '未确认' }}</small></td><td>{{ show(p.counters?.rx_pfc_packets) }}</td><td>{{ show(p.counters?.tx_pfc_packets) }}</td><td>{{ show(p.counters?.rx_pause_packets) }}</td><td>{{ show(p.counters?.tx_pause_packets) }}</td><td>{{ show(p.counters?.rx_congestion_drops) }}</td><td>{{ show(p.counters?.tx_congestion_drops) }}</td><td>{{ bytes(p.tc3_usage_bytes) }}</td><td>{{ p.pause?.quality==='valid' ? show(p.pause.rx_quanta?.[3]) + ' quanta' : '不可用' }}</td><td>{{ p.pause?.quality==='valid' ? hexMask(p.pause.generated_smp_mask) : '不可用' }}</td><td>{{ pc3SmpLabel(p.pc3_smp) }}</td><td>{{ hexMask(p.rx_class_mask_hardware ?? p.watchdog?.hardware_rx_mask) }}</td><td>{{ bytes(p.cnp_usage_bytes) }}</td></tr><tr v-if="failed || !operational?.ports.length"><td colspan="14">暂无有效端口读数</td></tr></tbody></table></div>
         <details class="subsection"><summary>队列映射与硬件水位</summary><template v-if="!failed && operational"><p class="body-copy">TC → SMP：{{ operational.tc_smp_map?.join(' / ') || '不可用' }}</p><p class="body-copy">共享分区占用：{{ operational.smp_usage_bytes?.map(bytes).join(' / ') || '不可用' }}（不包含 RX 私有区域）</p><pre class="roce-json">{{ JSON.stringify({shared:operational.shared_watermarks, ports:operational.watermarks},null,2) }}</pre></template></details>
       </section>
       <section v-if="!failed && operational?.diagnostics" class="card"><h2>暂停观测与近期事件</h2><p class="body-copy">后台每 {{ operational.diagnostics.interval_seconds }} 秒采样，记录当前配置的队列峰值。历史保留在本次服务进程中，最多 180 个采样和 64 条事件。</p>

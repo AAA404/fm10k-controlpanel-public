@@ -44,7 +44,7 @@
 #define STPD_TC_FLUSH_MIN_SEC 2
 #define STPD_AGREEMENT_REPLY_SEC 6
 #define STPD_DEFAULT_BRIDGE_PRIORITY 0x8000
-#define STPD_DEFAULT_PORT_COST 1
+#define STPD_DEFAULT_PORT_COST 2000
 #define STPD_MAX_MSTI_OPS 512
 #define STPD_VLAN_LIST_CAPACITY (STPD_MST_MAX_VLANS - 1)
 #define FM_STP_STATE_FORWARDING 3
@@ -58,6 +58,7 @@ static int g_cfg_max_age_sec = 0;
 static int g_cfg_forward_delay_sec = 0;
 static int g_cfg_mst_max_hops = 0;
 static int g_cfg_port_path_cost[STPD_MAX_PORTS];
+static u64 g_cfg_port_speed_mbps[STPD_MAX_PORTS];
 static int g_cfg_port_priority[STPD_MAX_PORTS];
 static bool g_cfg_port_priority_valid[STPD_MAX_PORTS];
 static bool g_cfg_mstp_enabled = false;
@@ -189,32 +190,161 @@ void stpd_mst_digest_hex(char *out, size_t out_size) {
     }
 }
 
+static int stpd_speed_mbps_path_cost(u64 speed_mbps) {
+    u64 cost;
+    if (speed_mbps == 0)
+        return 0;
+    cost = 20000000ULL / speed_mbps;
+    if (cost < 1)
+        cost = 1;
+    if (cost > 200000000ULL)
+        cost = 200000000ULL;
+    return (int)cost;
+}
+
+static u64 stpd_speed_to_mbps(const char *speed) {
+    if (!speed)
+        return 0;
+    if (strcmp(speed, "1g") == 0 || strcmp(speed, "1000m") == 0)
+        return 1000ULL;
+    if (strcmp(speed, "10g") == 0)
+        return 10000ULL;
+    if (strcmp(speed, "25g") == 0)
+        return 25000ULL;
+    if (strcmp(speed, "40g") == 0)
+        return 40000ULL;
+    if (strcmp(speed, "100g") == 0)
+        return 100000ULL;
+    return 0;
+}
+
+static int stpd_speed_path_cost(const char *speed) {
+    return stpd_speed_mbps_path_cost(stpd_speed_to_mbps(speed));
+}
+
+static u64 stpd_port_speed_mbps(int port) {
+    nl_port_entry entry;
+    if (port > 0 && port < STPD_MAX_PORTS &&
+        g_cfg_port_speed_mbps[port] > 0)
+        return g_cfg_port_speed_mbps[port];
+    if (nl_ifid_get_by_logical_port(port, &entry)) {
+        u64 bps = entry.line_rate ? entry.line_rate : entry.default_speed;
+        if (bps >= 1000000ULL)
+            return bps / 1000000ULL;
+    }
+    return 0;
+}
+
 int stpd_port_path_cost(int port) {
     nl_port_entry entry;
     if (port > 0 && port < STPD_MAX_PORTS &&
         g_cfg_port_path_cost[port] > 0)
         return g_cfg_port_path_cost[port];
-    if (nl_ifid_get_by_logical_port(port, &entry) && entry.rstp_cost > 0)
-        return entry.rstp_cost;
+    if (port >= STP_AGGREGATE_BASE &&
+        port < STP_AGGREGATE_BASE + STP_AGGREGATE_COUNT) {
+        u32 mask = stp_port_scope_mask(port);
+        u64 total_mbps = 0;
+        for (int p = 1; p <= 24; ++p) {
+            if (mask & (1U << (p - 1)))
+                total_mbps += stpd_port_speed_mbps(p);
+        }
+        if (total_mbps > 0)
+            return stpd_speed_mbps_path_cost(total_mbps);
+    }
+    if (nl_ifid_get_by_logical_port(port, &entry)) {
+        u64 bps = entry.line_rate ? entry.line_rate : entry.default_speed;
+        if (entry.rstp_cost > 0)
+            return entry.rstp_cost;
+        if (bps >= 1000000ULL)
+            return stpd_speed_mbps_path_cost(bps / 1000000ULL);
+    }
     return STPD_DEFAULT_PORT_COST;
 }
 
-static int stpd_speed_path_cost(const char *speed) {
-    if (speed && strcmp(speed, "10g") == 0)
-        return 10;
-    if (speed && strcmp(speed, "25g") == 0)
-        return 4;
-    return 0;
+static int stpd_fm10k_epl_lane_to_port(int epl, int lane) {
+    nl_port_entry entry;
+    if (lane < 0 || lane > 3)
+        return -1;
+    for (int port = 1; port <= 24; ++port) {
+        if (nl_ifid_get_by_logical_port(port, &entry) &&
+            entry.epl_port == epl && entry.lane == lane)
+            return port;
+    }
+    switch (epl) {
+    case 0: return 1 + lane;
+    case 1: return 5 + lane;
+    case 2: return 9 + lane;
+    case 5: return 13 + lane;
+    case 6: return 17 + lane;
+    case 7: return 21 + lane;
+    default: return -1;
+    }
 }
 
 static void load_interface_speed_path_costs(char *xml, int *costs,
-                                            int max_ports) {
+                                            u64 *speeds_mbps, int max_ports) {
+    char *panel;
+    char *panel_end;
     char *interfaces;
     char *interfaces_end;
     char *p;
 
     if (!xml || !costs || max_ports <= 0)
         return;
+
+    panel = strstr(xml, "<fm10k-panel>");
+    panel_end = panel ? strstr(panel, "</fm10k-panel>") : NULL;
+    if (panel && panel_end) {
+        p = panel;
+        while ((p = strstr(p, "<port-group>")) && p < panel_end) {
+            char *end = strstr(p, "</port-group>");
+            char epl_s[16] = {0};
+            char mode[16] = {0};
+            int epl;
+
+            if (!end || end > panel_end)
+                break;
+            if (stp_config_xml_leaf(p, end, "epl", epl_s, sizeof(epl_s)) == 0 &&
+                stp_config_xml_leaf(p, end, "mode", mode, sizeof(mode)) == 0) {
+                epl = atoi(epl_s);
+                if (strcmp(mode, "100g") == 0 || strcmp(mode, "40g") == 0) {
+                    u64 mbps = strcmp(mode, "100g") == 0 ? 100000ULL : 40000ULL;
+                    int port = stpd_fm10k_epl_lane_to_port(epl, 0);
+                    if (port > 0 && port < max_ports) {
+                        costs[port] = stpd_speed_mbps_path_cost(mbps);
+                        if (speeds_mbps)
+                            speeds_mbps[port] = mbps;
+                    }
+                } else if (strcmp(mode, "split") == 0) {
+                    char *lp = p;
+                    while ((lp = strstr(lp, "<lane>")) && lp < end) {
+                        char *lend = strstr(lp, "</lane>");
+                        char idx_s[16] = {0};
+                        char spd_s[16] = {0};
+                        if (!lend || lend > end)
+                            break;
+                        if (stp_config_xml_leaf(lp, lend, "index", idx_s,
+                                                sizeof(idx_s)) == 0 &&
+                            stp_config_xml_leaf(lp, lend, "speed", spd_s,
+                                                sizeof(spd_s)) == 0) {
+                            int lane_idx = atoi(idx_s);
+                            int lane_gbps = atoi(spd_s);
+                            int port = stpd_fm10k_epl_lane_to_port(epl, lane_idx);
+                            if (port > 0 && port < max_ports && lane_gbps > 0) {
+                                u64 mbps = (u64)lane_gbps * 1000ULL;
+                                costs[port] = stpd_speed_mbps_path_cost(mbps);
+                                if (speeds_mbps)
+                                    speeds_mbps[port] = mbps;
+                            }
+                        }
+                        lp = lend + strlen("</lane>");
+                    }
+                }
+            }
+            p = end + strlen("</port-group>");
+        }
+    }
+
     interfaces = strstr(xml, "<interfaces>");
     interfaces_end = interfaces ? strstr(interfaces, "</interfaces>") : NULL;
     if (!interfaces || !interfaces_end)
@@ -226,6 +356,7 @@ static void load_interface_speed_path_costs(char *xml, int *costs,
         char ifname[64] = {0};
         char speed[16] = {0};
         int port;
+        u64 mbps;
         int cost;
 
         if (!end || end > interfaces_end)
@@ -238,9 +369,13 @@ static void load_interface_speed_path_costs(char *xml, int *costs,
             continue;
         }
         port = ifname_to_port(ifname);
+        mbps = stpd_speed_to_mbps(speed);
         cost = stpd_speed_path_cost(speed);
-        if (port > 0 && port < max_ports && cost > 0)
+        if (port > 0 && port < max_ports && cost > 0) {
             costs[port] = cost;
+            if (speeds_mbps && mbps > 0)
+                speeds_mbps[port] = mbps;
+        }
         p = end + strlen("</interface>");
     }
 }
@@ -752,6 +887,7 @@ static bool reload_stp_config_work(bool force, stp_mst_config_work *mst_cfg) {
     int cfg_forward_delay_sec = 0;
     int cfg_mst_max_hops = 0;
     int cfg_speed_path_cost[STPD_MAX_PORTS] = {0};
+    u64 cfg_port_speed_mbps[STPD_MAX_PORTS] = {0};
     bool cfg_mstp_enabled = false;
     u8 local_mac[6] = {0};
 
@@ -790,6 +926,7 @@ static bool reload_stp_config_work(bool force, stp_mst_config_work *mst_cfg) {
         stp_end = stp;
     }
     load_interface_speed_path_costs(xml, cfg_speed_path_cost,
+                                    cfg_port_speed_mbps,
                                     STPD_MAX_PORTS);
 
     {
@@ -823,6 +960,7 @@ static bool reload_stp_config_work(bool force, stp_mst_config_work *mst_cfg) {
     g_stp.config_mtime = mtime;
     g_stp.config_mtime_nsec = mtime_nsec;
     memset(g_cfg_port_path_cost, 0, sizeof(g_cfg_port_path_cost));
+    memset(g_cfg_port_speed_mbps, 0, sizeof(g_cfg_port_speed_mbps));
     memset(g_cfg_port_priority, 0, sizeof(g_cfg_port_priority));
     memset(g_cfg_port_priority_valid, 0, sizeof(g_cfg_port_priority_valid));
     g_cfg_bridge_priority = cfg_bridge_priority;
@@ -834,6 +972,8 @@ static bool reload_stp_config_work(bool force, stp_mst_config_work *mst_cfg) {
     for (int i = 1; i < STPD_MAX_PORTS; i++) {
         if (cfg_speed_path_cost[i] > 0)
             g_cfg_port_path_cost[i] = cfg_speed_path_cost[i];
+        if (cfg_port_speed_mbps[i] > 0)
+            g_cfg_port_speed_mbps[i] = cfg_port_speed_mbps[i];
     }
     if (cfg_mstp_enabled)
         apply_mst_config_locked(mst_cfg, local_mac);
@@ -3101,7 +3241,11 @@ static void clear_bpdu_guard(nl_conn *conn, nl_msg_hdr *msg) {
         payload[n] = '\0';
     }
 
-    if (sscanf(payload, "interface=%63s", ifname) != 1 ||
+    int consumed = -1;
+    bool protocol_blocked = false;
+
+    if (sscanf(payload, "interface=%63s %n", ifname, &consumed) != 1 ||
+        consumed < 0 || payload[consumed] != '\0' ||
         ifname_to_port(ifname) <= 0) {
         send_text_response(conn, msg, -1,
                            "invalid BPDU guard clear request");
@@ -3115,11 +3259,13 @@ static void clear_bpdu_guard(nl_conn *conn, nl_msg_hdr *msg) {
 
     pthread_mutex_lock(&g_stp.lock);
     stp_port_stats *ps = find_port_stats_locked(port);
-    if (ps)
+    if (ps) {
         was_blocked = ps->guard_blocked;
+        protocol_blocked = ps->protocol_blocked;
+    }
     pthread_mutex_unlock(&g_stp.lock);
 
-    if (was_blocked &&
+    if (was_blocked && !protocol_blocked &&
         set_port_stp_state_all_vlans(port, 0, FM_STP_STATE_FORWARDING,
                                      err, sizeof(err)) != 0) {
         snprintf(resp, sizeof(resp), "failed to clear BPDU guard on %s: %s",

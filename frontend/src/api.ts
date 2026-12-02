@@ -1,3 +1,5 @@
+import type { RstpClearBpduGuardResponse } from './types'
+
 let csrf = ''
 let sessionGeneration = 0
 let sessionChange: Promise<void>|null = null
@@ -47,4 +49,8 @@ export async function api<T = any>(path: string, body?: unknown, method?: string
     if (transition && sessionChange === transition) sessionChange = null
     release?.()
   }
+}
+
+export function clearBpduGuard(port: number) {
+  return api<RstpClearBpduGuardResponse>('/operational/rstp/clear-bpdu-guard', { port })
 }

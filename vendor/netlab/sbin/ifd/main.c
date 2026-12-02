@@ -1,3 +1,4 @@
+/* Modified for fm10k-controlpanel; original import digests are in SOURCE_MANIFEST.json. */
 #include "netlab/daemon.h"
 #include "netlab/error.h"
 #include "netlab/interface_id.h"
@@ -804,20 +805,46 @@ static int ifd_dispatch(nl_conn *conn, nl_msg_hdr *msg, void *ctx) {
     }
 }
 
+static int init_monotonic_cond(pthread_cond_t *cond) {
+#ifdef __APPLE__
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    int rc;
+
+    if (pthread_condattr_init(&attr) != 0)
+        return -1;
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0)
+        rc = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return rc;
+#endif
+}
+
 static void *ifd_refresh_main(void *arg) {
     ifd_ctx *state = arg;
 
     for (;;) {
-        struct timespec deadline;
         bool force_reload;
         u64 target_generation;
 
         pthread_mutex_lock(&state->refresh_lock);
         if (state->refresh_running && !state->refresh_requested) {
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += IFD_REFRESH_INTERVAL_SEC;
-            (void)pthread_cond_timedwait(&state->refresh_cond,
-                                         &state->refresh_lock, &deadline);
+#ifdef __APPLE__
+            struct timespec rel = { .tv_sec = IFD_REFRESH_INTERVAL_SEC,
+                                    .tv_nsec = 0 };
+            (void)pthread_cond_timedwait_relative_np(&state->refresh_cond,
+                                                     &state->refresh_lock,
+                                                     &rel);
+#else
+            struct timespec deadline;
+            if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+                deadline.tv_sec += IFD_REFRESH_INTERVAL_SEC;
+                (void)pthread_cond_timedwait(&state->refresh_cond,
+                                             &state->refresh_lock, &deadline);
+            }
+#endif
         }
         if (!state->refresh_running) {
             pthread_mutex_unlock(&state->refresh_lock);
@@ -866,9 +893,17 @@ static int ifd_on_init(void *ctx) {
     (void)ctx;
     memset(&g_ifd, 0, sizeof(g_ifd));
     memset(&g_cfg_cache, 0, sizeof(g_cfg_cache));
-    pthread_mutex_init(&g_ifd.lock, NULL);
-    pthread_mutex_init(&g_ifd.refresh_lock, NULL);
-    pthread_cond_init(&g_ifd.refresh_cond, NULL);
+    if (pthread_mutex_init(&g_ifd.lock, NULL) != 0)
+        return -1;
+    if (pthread_mutex_init(&g_ifd.refresh_lock, NULL) != 0) {
+        pthread_mutex_destroy(&g_ifd.lock);
+        return -1;
+    }
+    if (init_monotonic_cond(&g_ifd.refresh_cond) != 0) {
+        pthread_mutex_destroy(&g_ifd.refresh_lock);
+        pthread_mutex_destroy(&g_ifd.lock);
+        return -1;
+    }
     refresh_state(true);
     g_ifd.refresh_running = true;
     if (pthread_create(&g_ifd.refresh_thread, NULL,

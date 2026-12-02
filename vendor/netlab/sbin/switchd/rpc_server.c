@@ -40,7 +40,9 @@ static nl_stp_snapshot g_stp_snapshot_rpc_cache;
 static u64 g_stp_snapshot_invalidation_generation;
 
 static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
-                                   nl_msg_hdr *msg);
+                                   nl_msg_hdr *msg,
+                                   int *dispatch_status_out,
+                                   bool *stp_invalidated_out);
 
 static u64 monotonic_ms(void) {
     struct timespec now;
@@ -122,6 +124,21 @@ static bool stp_snapshot_invalidating_mutator(nl_rpc_method method) {
     }
 }
 
+static bool stp_snapshot_rejection_preserves_cache(int status) {
+    switch (status) {
+        case NL_ERR_RPC_BUSY:
+        case NL_ERR_COMMIT_LOCKED:
+        case NL_ERR_CAPABILITY_INSUFFICIENT:
+        case NL_ERR_MALFORMED_REQUEST:
+        case NL_ERR_TX_ID_REQUIRED:
+        case NL_ERR_INVALID_VALUE:
+        case NL_ERR_PRE_STATE_MISSING:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void stp_snapshot_rpc_cache_invalidate(void) {
     pthread_mutex_lock(&g_stp_snapshot_rpc_lock);
     nl_stp_snapshot_reset(&g_stp_snapshot_rpc_cache);
@@ -131,17 +148,69 @@ static void stp_snapshot_rpc_cache_invalidate(void) {
     pthread_mutex_unlock(&g_stp_snapshot_rpc_lock);
 }
 
+static bool hal_rpc_admit(nl_conn *conn, nl_msg_hdr *msg) {
+    const nl_rpc_contract *contract;
+    if (!msg) {
+        NL_LOG_WARN("switchd: refusing null rpc request");
+        return false;
+    }
+
+    contract = nl_rpc_contract_lookup(NL_DAEMON_SWITCHD, msg->method);
+    if (!contract ||
+        !nl_rpc_contract_payload_valid(
+            contract->request_format, msg->payload, msg->payload_len,
+            contract->max_request_len)) {
+        NL_LOG_WARN("switchd: invalid contract payload method=%u payload=%u",
+                    msg->method, msg->payload_len);
+        nl_send_response(conn, msg->request_id, NL_ERR_MALFORMED_REQUEST);
+        return false;
+    }
+
+    if ((contract->flags & NL_RPC_CONTRACT_TX_ID_REQUIRED) &&
+        msg->tx_id == 0) {
+        nl_send_response(conn, msg->request_id, NL_ERR_TX_ID_REQUIRED);
+        return false;
+    }
+
+    if (fm10k_native_profile() && !sdk_native_rpc_supported(msg->method)) {
+        nl_send_response(conn, msg->request_id, NL_ERR_CAPABILITY_INSUFFICIENT);
+        return false;
+    }
+    bool native_replay = fm10k_native_ready() && msg->daemon_id == NL_DAEMON_CONFIGD &&
+        (msg->method == NL_SWITCHD_L2_PLAN_APPLY || msg->method == NL_SWITCHD_L2_PLAN_ROLLBACK ||
+         msg->method == NL_SWITCHD_COMMIT_MARK_SUCCESS || msg->method == NL_SWITCHD_COMMIT_MARK_FAILED ||
+         msg->method == NL_SWITCHD_FM10K_BIND);
+    if (fm10k_native_profile() && !fm10k_native_bound() &&
+        !sdk_native_rpc_observable(msg->method) && !native_replay) {
+        nl_send_response(conn, msg->request_id, NL_ERR_CAPABILITY_INSUFFICIENT);
+        return false;
+    }
+
+    return true;
+}
+
 void hal_rpc_dispatch(struct sdk_context *ctx, nl_conn *conn,
                       nl_msg_hdr *msg) {
+    /* Rejected requests cannot invalidate an unrelated read snapshot.
+     * The inner handler repeats admission after taking the mutation lease. */
+    if (!hal_rpc_admit(conn, msg)) return;
     bool mutation_lease = false;
+    bool protocol_runtime = fm10k_native_profile() && msg &&
+        msg->daemon_id != NL_DAEMON_CONFIGD &&
+        sdk_native_protocol_runtime(msg->method);
     bool invalidates_stp = msg &&
         stp_snapshot_invalidating_mutator(msg->method);
+    bool defer_stp_invalidation = invalidates_stp &&
+        (protocol_runtime ||
+         msg->method == NL_SWITCHD_L2_PLAN_APPLY ||
+         msg->method == NL_SWITCHD_L2_PLAN_ROLLBACK);
     int status;
+    int dispatch_status = 0;
+    bool stp_invalidated = false;
 
     if (ctx && ctx->hw_tracker && msg &&
         l2_transaction_scoped_mutator(msg->method) &&
-        !(fm10k_native_profile() && msg->daemon_id != NL_DAEMON_CONFIGD &&
-          sdk_native_protocol_runtime(msg->method)) &&
+        !protocol_runtime &&
         !(msg->method == NL_SWITCHD_L2_PLAN_APPLY &&
           msg->daemon_id == NL_DAEMON_CONFIGD)) {
         status = hw_state_tracker_begin_l2_mutation(
@@ -151,12 +220,18 @@ void hal_rpc_dispatch(struct sdk_context *ctx, nl_conn *conn,
             return;
         }
         mutation_lease = true;
+        if (!hal_rpc_admit(conn, msg)) {
+            hw_state_tracker_end_l2_mutation(ctx->hw_tracker);
+            return;
+        }
     }
 
-    if (invalidates_stp)
+    if (invalidates_stp && !defer_stp_invalidation)
         stp_snapshot_rpc_cache_invalidate();
-    hal_rpc_dispatch_inner(ctx, conn, msg);
-    if (invalidates_stp)
+    hal_rpc_dispatch_inner(ctx, conn, msg, &dispatch_status, &stp_invalidated);
+    if (invalidates_stp && !stp_invalidated &&
+        (!defer_stp_invalidation ||
+         !stp_snapshot_rejection_preserves_cache(dispatch_status)))
         stp_snapshot_rpc_cache_invalidate();
     if (mutation_lease)
         hw_state_tracker_end_l2_mutation(ctx->hw_tracker);
@@ -1173,45 +1248,16 @@ static int run_l3_runtime_op(struct sdk_context *ctx, struct sdk_op *op,
 }
 
 static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
-                                   nl_msg_hdr *msg) {
-    const nl_rpc_contract *contract;
+                                   nl_msg_hdr *msg,
+                                   int *dispatch_status_out,
+                                   bool *stp_invalidated_out) {
     struct sdk_result result;
     struct sdk_op op;
     const char *payload;
 
-    if (!msg) {
-        NL_LOG_WARN("switchd: refusing null rpc request");
-        return;
-    }
-
-    contract = nl_rpc_contract_lookup(NL_DAEMON_SWITCHD, msg->method);
-    if (!contract ||
-        !nl_rpc_contract_payload_valid(
-            contract->request_format, msg->payload, msg->payload_len,
-            contract->max_request_len)) {
-        NL_LOG_WARN("switchd: invalid contract payload method=%u payload=%u",
-                    msg->method, msg->payload_len);
-        nl_send_response(conn, msg->request_id, NL_ERR_MALFORMED_REQUEST);
-        return;
-    }
-
-    if ((contract->flags & NL_RPC_CONTRACT_TX_ID_REQUIRED) &&
-        msg->tx_id == 0) {
-        nl_send_response(conn, msg->request_id, NL_ERR_TX_ID_REQUIRED);
-        return;
-    }
-
-    if (fm10k_native_profile() && !sdk_native_rpc_supported(msg->method)) {
-        nl_send_response(conn, msg->request_id, NL_ERR_CAPABILITY_INSUFFICIENT);
-        return;
-    }
-    bool native_replay = fm10k_native_ready() && msg->daemon_id == NL_DAEMON_CONFIGD &&
-        (msg->method == NL_SWITCHD_L2_PLAN_APPLY || msg->method == NL_SWITCHD_L2_PLAN_ROLLBACK ||
-         msg->method == NL_SWITCHD_COMMIT_MARK_SUCCESS || msg->method == NL_SWITCHD_COMMIT_MARK_FAILED ||
-         msg->method == NL_SWITCHD_FM10K_BIND);
-    if (fm10k_native_profile() && !fm10k_native_bound() &&
-        !sdk_native_rpc_observable(msg->method) && !native_replay) {
-        nl_send_response(conn, msg->request_id, NL_ERR_CAPABILITY_INSUFFICIENT);
+    if (!hal_rpc_admit(conn, msg)) {
+        if (dispatch_status_out)
+            *dispatch_status_out = NL_ERR_CAPABILITY_INSUFFICIENT;
         return;
     }
 
@@ -2906,11 +2952,14 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
         case NL_SWITCHD_LAG_ADD_PORT: {
             int lag_id = 0, port = 0;
             uint64_t generation = 0;
+            int exec_status;
             nl_port_entry entry;
             if (!nl_lag_runtime_request_parse(payload, fm10k_native_profile(),
                                              &lag_id, &port, &generation) ||
                 !nl_ifid_get_by_logical_port(port, &entry) ||
                 !nl_ifid_is_user_port(port)) {
+                if (dispatch_status_out)
+                    *dispatch_status_out = NL_ERR_INVALID_VALUE;
                 nl_send_response(conn, msg->request_id,
                                  NL_ERR_INVALID_VALUE);
                 break;
@@ -2920,8 +2969,17 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
             op.args.lag.lag_id = lag_id;
             op.args.lag.port = port;
             op.args.lag.native_generation = generation;
-            sdk_exec_with_prio(ctx->exec, &op, &result,
-                               SDK_PRIO_CONFIG_CHANGE, 30000);
+            exec_status = sdk_exec_with_prio(ctx->exec, &op, &result,
+                                             SDK_PRIO_CONFIG_CHANGE, 30000);
+            if (exec_status != 0 && result.status == 0)
+                result.status = exec_status;
+            if (dispatch_status_out)
+                *dispatch_status_out = result.status;
+            if (!stp_snapshot_rejection_preserves_cache(result.status)) {
+                stp_snapshot_rpc_cache_invalidate();
+                if (stp_invalidated_out)
+                    *stp_invalidated_out = true;
+            }
             nl_send_response(conn, msg->request_id, result.status);
             break;
         }
@@ -3034,11 +3092,14 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
         case NL_SWITCHD_STP_RUNTIME_SET: { // HAL_RUNTIME_STP_SET — operational guard override
             int vid = 0, port = 0, state = 0;
             int consumed = -1;
+            int exec_status;
             if (sscanf(payload, "vid=%d port=%d state=%d %n",
                        &vid, &port, &state, &consumed) != 3 ||
                 !payload_fully_consumed(payload, consumed) ||
                 vid < 1 || vid > 4094 || port <= 0 ||
                 state < 0 || state > 4) {
+                if (dispatch_status_out)
+                    *dispatch_status_out = NL_ERR_INVALID_VALUE;
                 nl_send_response(conn, msg->request_id,
                                  NL_ERR_INVALID_VALUE);
                 break;
@@ -3047,8 +3108,17 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
             op.args.vlan.vid = (u16)vid;
             op.args.vlan.port = port;
             op.args.vlan.stp_state = state;
-            sdk_exec_with_prio(ctx->exec, &op, &result,
-                               SDK_PRIO_CONFIG_CHANGE, 10000);
+            exec_status = sdk_exec_with_prio(ctx->exec, &op, &result,
+                                             SDK_PRIO_CONFIG_CHANGE, 10000);
+            if (exec_status != 0 && result.status == 0)
+                result.status = exec_status;
+            if (dispatch_status_out)
+                *dispatch_status_out = result.status;
+            if (!stp_snapshot_rejection_preserves_cache(result.status)) {
+                stp_snapshot_rpc_cache_invalidate();
+                if (stp_invalidated_out)
+                    *stp_invalidated_out = true;
+            }
             if (result.status == 0) {
                 NL_LOG_NOTICE("runtime STP override: vlan=%d port=%d state=%d",
                               vid, port, state);
@@ -4626,6 +4696,8 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
             n_steps = l2_plan_parse(payload, parsed_plan);
             if (n_steps <= 0) {
                 NL_LOG_ERR("method 40: plan parse failed (n_steps=%d)", n_steps);
+                if (dispatch_status_out)
+                    *dispatch_status_out = NL_ERR_INVALID_VALUE;
                 nl_send_response(
                     conn, msg->request_id, NL_ERR_INVALID_VALUE);
                 l2_apply_plan_reset(parsed_plan);
@@ -4637,6 +4709,8 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
                 tracker_status = hw_state_tracker_reserve_l2(
                     ctx->hw_tracker, msg->tx_id, parsed_plan, &plan);
                 if (tracker_status != 0) {
+                    if (dispatch_status_out)
+                        *dispatch_status_out = tracker_status;
                     nl_send_response(
                         conn, msg->request_id, tracker_status);
                     l2_apply_plan_reset(parsed_plan);
@@ -4663,6 +4737,13 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
             }
             if (result.status == 0)
                 sync_apply_plan_port_cache(ctx, plan);
+            if (dispatch_status_out)
+                *dispatch_status_out = result.status;
+            if (!stp_snapshot_rejection_preserves_cache(result.status)) {
+                stp_snapshot_rpc_cache_invalidate();
+                if (stp_invalidated_out)
+                    *stp_invalidated_out = true;
+            }
             // Send structured response
             char resp[256];
             snprintf(resp, sizeof(resp),
@@ -4690,6 +4771,8 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
                 ctx->hw_tracker, msg->tx_id, &plan,
                 &already_rolled_back);
             if (tracker_status != 0) {
+                if (dispatch_status_out)
+                    *dispatch_status_out = tracker_status;
                 nl_send_response(
                     conn, msg->request_id, tracker_status);
                 break;
@@ -4706,6 +4789,8 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
                 break;
             }
             if (!plan) {
+                if (dispatch_status_out)
+                    *dispatch_status_out = NL_ERR_PRE_STATE_MISSING;
                 nl_send_response(
                     conn, msg->request_id,
                     NL_ERR_PRE_STATE_MISSING);
@@ -4727,6 +4812,13 @@ static void hal_rpc_dispatch_inner(struct sdk_context *ctx, nl_conn *conn,
                 ctx->hw_tracker, msg->tx_id, result.status);
             if (tracker_status != 0)
                 result.status = tracker_status;
+            if (dispatch_status_out)
+                *dispatch_status_out = result.status;
+            if (!stp_snapshot_rejection_preserves_cache(result.status)) {
+                stp_snapshot_rpc_cache_invalidate();
+                if (stp_invalidated_out)
+                    *stp_invalidated_out = true;
+            }
             snprintf(
                 resp, sizeof(resp),
                 "<l2-plan-rollback status=\"%s\" "

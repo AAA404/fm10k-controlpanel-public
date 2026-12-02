@@ -6,6 +6,7 @@
 #include "netlab/interface_id.h"
 #include "sdk_event_barrier.h"
 #include "sflow_capture.h"
+#include "hal_qos.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -16,7 +17,6 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <pthread.h>
-#include <semaphore.h>
 #include <unistd.h>
 #include <fm_sdk.h>
 #include <api/fm_api_event_types.h>
@@ -42,8 +42,10 @@ extern void hal_packet_capture_direct(fm_eventPktRecv *event);
 #define NETLAB_PORT_RECOVERY_UNKNOWN_GRACE_POLLS 3
 #define NETLAB_RAW_SOCKET_MIN_MTU 1518
 
-static sem_t g_switch_ready_sem;
-static bool g_sem_inited = false;
+static pthread_mutex_t g_switch_ready_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_switch_ready_cond;
+static bool g_switch_ready_inited = false;
+static bool g_switch_ready = false;
 static time_t g_port_recovery_started[NETLAB_PORT_RETRAIN_MAX];
 static time_t g_port_recovery_last_poll = 0;
 static int g_port_recovery_attempts[NETLAB_PORT_RETRAIN_MAX];
@@ -552,7 +554,11 @@ static void event_handler(fm_int event, fm_int sw, void *ptr) {
 
     switch (event) {
         case FM_EVENT_SWITCH_INSERTED:
-            if (g_sem_inited) sem_post(&g_switch_ready_sem);
+            pthread_mutex_lock(&g_switch_ready_lock);
+            g_switch_ready = true;
+            if (g_switch_ready_inited)
+                pthread_cond_broadcast(&g_switch_ready_cond);
+            pthread_mutex_unlock(&g_switch_ready_lock);
             break;
         case FM_EVENT_PKT_RECV: {
             fm_eventPktRecv *pkt_info = (fm_eventPktRecv *)ptr;
@@ -966,16 +972,30 @@ int sdk_bringup(struct sdk_context **out) {
         }
     }
 
-    if (!g_sem_inited) {
-        if (sem_init(&g_switch_ready_sem, 0, 0) != 0) {
+    pthread_mutex_lock(&g_switch_ready_lock);
+    if (!g_switch_ready_inited) {
+        pthread_condattr_t cond_attr;
+        int rc = pthread_condattr_init(&cond_attr);
+        if (rc == 0) {
+#ifndef __APPLE__
+            rc = pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+#endif
+            if (rc == 0)
+                rc = pthread_cond_init(&g_switch_ready_cond, &cond_attr);
+            (void)pthread_condattr_destroy(&cond_attr);
+        }
+        if (rc != 0) {
+            pthread_mutex_unlock(&g_switch_ready_lock);
             snprintf(
                 ctx->pfe_cap.init_error,
                 sizeof(ctx->pfe_cap.init_error),
-                "switch-ready semaphore: %s", strerror(errno));
+                "switch-ready condvar: %s", strerror(rc));
             goto fail;
         }
-        g_sem_inited = true;
+        g_switch_ready_inited = true;
     }
+    g_switch_ready = false;
+    pthread_mutex_unlock(&g_switch_ready_lock);
 
     NL_LOG_INFO("SDK bringup step 1: fmOSInitialize");
     st = fmOSInitialize();
@@ -1038,11 +1058,23 @@ int sdk_bringup(struct sdk_context **out) {
     NL_LOG_INFO("SDK bringup step 3: wait for switch event (%ds timeout)",
                 switch_ready_timeout);
     struct timespec ts;
+#ifndef __APPLE__
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
     clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     ts.tv_sec += switch_ready_timeout;
 
-    int sem_ret = sem_timedwait(&g_switch_ready_sem, &ts);
-    if (sem_ret != 0) {
+    pthread_mutex_lock(&g_switch_ready_lock);
+    while (!g_switch_ready) {
+        int wait_ret = pthread_cond_timedwait(
+            &g_switch_ready_cond, &g_switch_ready_lock, &ts);
+        if (wait_ret == ETIMEDOUT || (wait_ret != 0 && wait_ret != EINTR))
+            break;
+    }
+    bool switch_ready = g_switch_ready;
+    pthread_mutex_unlock(&g_switch_ready_lock);
+    if (!switch_ready) {
         NL_LOG_ERR("SDK switch_ready timeout (%ds) - no switch detected?",
                    switch_ready_timeout);
         ctx->pfe_cap.sdk_initialized = false;
@@ -1537,6 +1569,7 @@ int sdk_fm10k_control_initialize(struct sdk_context *ctx, const char *netdev) {
     CONTROL_CHECK(fmSetSwitchAttribute(sw, FM_SWITCH_PAUSE_SMAC, &pause_mac));
     CONTROL_CHECK(fmGetSwitchAttribute(sw, FM_SWITCH_PAUSE_SMAC, &actual_pause_mac));
     if (pause_mac != actual_pause_mac) return NL_ERR_READBACK_MISMATCH;
+    CONTROL_CHECK(hal_qos_sync_mtu_table(sw, false));
     CONTROL_CHECK(hal_qos_roce_buffer_ready(sw));
     /* Record even a failed partial raw-socket attempt for the SDK shutdown
      * path, whose listener thread cannot safely be reused in this process. */

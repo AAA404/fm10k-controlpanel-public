@@ -174,3 +174,59 @@ def test_igmp_fast_leave_requires_direct_receiver():
         SwitchConfiguration.model_validate(value)
     value["ports"]["1"]["direct_receiver"] = True
     assert SwitchConfiguration.model_validate(value).igmp.fast_leave_ports == [1]
+
+
+def test_bandwidth_tracks_te_reservation_dynamically():
+    from fm10k_controlpanel.board import bandwidth
+    cfg = SwitchConfiguration()
+    default_budget = bandwidth(cfg)
+    assert default_budget["external_gbps"] == 600
+    assert default_budget["internal_reserved_gbps"] == 20
+    assert default_budget["total_scheduler_gbps"] == 620
+    with_te = bandwidth(cfg, te_mbps=(10000, 10000))
+    assert with_te["internal_reserved_gbps"] == 40
+    assert with_te["total_scheduler_gbps"] == 640
+
+
+def test_igmp_lag_egress_min_rstp_lag_and_inactive_references():
+    from fm10k_controlpanel.netlab_codec import compile_configuration, parse_xml
+    base = SwitchConfiguration().model_dump(mode="json")
+    for port in ("1", "5", "9"):
+        base["ports"][port].update(enabled=True, pvid=1)
+    base["lags"] = [{"name": "ae0", "members": [1, 5]}]
+    base["igmp"].update(enabled=True, vlans=[1])
+    cfg = SwitchConfiguration.model_validate(base)
+    root = parse_xml(compile_configuration(cfg))
+    igmp_ifs = [n.findtext("name") for n in root.findall("./protocols/igmp-snooping/vlan/interface")]
+    assert igmp_ifs == ["et-0/0/8"]
+
+    # Reject LAG members in IGMP router_ports, fast_leave_ports, and static_groups.
+    for mut in (
+        lambda d: d["igmp"].update(router_ports=[1]),
+        lambda d: (d["ports"]["1"].update(direct_receiver=True), d["igmp"].update(fast_leave_ports=[1])),
+        lambda d: d["igmp"].update(static_groups=[{"address": "239.1.1.1", "vlan": 1, "ports": [5]}]),
+    ):
+        bad = SwitchConfiguration.model_validate(base).model_dump(mode="json")
+        mut(bad)
+        with pytest.raises(ValidationError, match="LAG"):
+            SwitchConfiguration.model_validate(bad)
+
+    # Reject LAG member RSTP overrides.
+    for field, val in (("edge", True), ("path_cost", 500), ("port_priority", 64)):
+        bad = SwitchConfiguration.model_validate(base).model_dump(mode="json")
+        bad["ports"]["1"][field] = val
+        with pytest.raises(ValidationError, match="RSTP"):
+            SwitchConfiguration.model_validate(bad)
+
+    # Reject egress_kbps in 1..21999.
+    bad_egress = SwitchConfiguration().model_dump(mode="json")
+    bad_egress["ports"]["1"]["egress_kbps"] = 1000
+    with pytest.raises(ValidationError, match="22000"):
+        SwitchConfiguration.model_validate(bad_egress)
+
+    # Reject non-default port_priority, direct_receiver, mtu, lldp on inactive port 2.
+    for field, val in (("port_priority", 64), ("direct_receiver", True), ("mtu", 9000), ("lldp", False)):
+        bad = SwitchConfiguration().model_dump(mode="json")
+        bad["ports"]["2"][field] = val
+        with pytest.raises(ValidationError, match="解除引用"):
+            SwitchConfiguration.model_validate(bad)

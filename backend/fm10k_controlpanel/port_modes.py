@@ -74,8 +74,18 @@ def configuration_changes(before: SwitchConfiguration, after: SwitchConfiguratio
             names = {"enabled": "启用", "ports": "参与端口", "priority": "无损优先级",
                      "mode": "模式", "classification": "优先级分类", "dscp": "数据 DSCP",
                      "cnp_dscp": "CNP DSCP", "dcbx": "DCBX 策略交换",
-                     "cable_length_m": "最长线缆（米）", "response_time_ns": "暂停响应上限（纳秒）"}
-            change["label"] = "RoCE · " + names.get(path[2], path[2])
+                     "cable_length_m": "最长线缆（米）", "response_time_ns": "暂停响应上限（纳秒）",
+                     "watchdog": "PFC watchdog"}
+            nested = {
+                ("watchdog", "enabled"): "PFC watchdog 启用",
+                ("watchdog", "detect_ms"): "PFC watchdog 检测时间（毫秒）",
+                ("watchdog", "recovery_ms"): "PFC watchdog 解除暂停时间（毫秒）",
+                ("watchdog", "cooldown_ms"): "PFC watchdog 冷却时间（毫秒）",
+            }
+            if len(path) >= 4 and (path[2], path[3]) in nested:
+                change["label"] = "RoCE · " + nested[(path[2], path[3])]
+            else:
+                change["label"] = "RoCE · " + names.get(path[2], path[2])
         if len(path) == 3 and path[0] == "ports" and path[2] in labels:
             change["label"] = f"P{path[1]} · {labels[path[2]]}"
     return changes

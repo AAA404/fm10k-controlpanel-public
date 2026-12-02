@@ -3152,6 +3152,13 @@ static int l2_validate_qos_intents_work(
             return l2_plan_set_error(err, err_size,
                              "class-of-service priority-flow-control interface %s must be a physical user port",
                              pfc[i].ifname, NULL);
+        {
+            const char *lag = l2_get_lag_member(ys, port->name);
+            if (lag && lag[0])
+                return l2_plan_set_error(err, err_size,
+                                 "class-of-service priority-flow-control interface %s cannot be a member of aggregate %s",
+                                 pfc[i].ifname, lag);
+        }
         if (pfc[i].rx_class_mask < 0 || pfc[i].rx_class_mask > 255)
             return l2_plan_set_error(err, err_size,
                              "class-of-service priority-flow-control interface %s rx-class-mask must be 0..255",
@@ -3168,6 +3175,20 @@ static int l2_validate_qos_intents_work(
             return l2_plan_set_error(err, err_size,
                              "class-of-service priority-flow-control interface %s shared-pause-mask must be 0..3",
                              pfc[i].ifname, NULL);
+        {
+            bool disabled = pfc[i].rx_class_mask == 0 &&
+                            pfc[i].tx_class_mask == 0 &&
+                            pfc[i].lossless_smp_mask == 0 &&
+                            pfc[i].shared_pause_mask == 0;
+            bool tc3_smp1 = pfc[i].rx_class_mask == 8 &&
+                            pfc[i].tx_class_mask == 8 &&
+                            pfc[i].lossless_smp_mask == 2 &&
+                            pfc[i].shared_pause_mask == 2;
+            if (!disabled && !tc3_smp1)
+                return l2_plan_set_error(err, err_size,
+                                 "class-of-service priority-flow-control interface %s supports only disabled (0) or TC3/SMP1 (rx=8 tx=8 lossless=2 shared=2)",
+                                 pfc[i].ifname, NULL);
+        }
         if (!fm10k_pfc_wd_policy_valid(&pfc[i].watchdog) ||
             (pfc[i].watchdog.detect_ms && (pfc[i].rx_class_mask != 8 ||
              pfc[i].tx_class_mask != 8 || pfc[i].lossless_smp_mask != 2 || pfc[i].shared_pause_mask != 2)))

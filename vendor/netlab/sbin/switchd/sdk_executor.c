@@ -6,6 +6,7 @@
 #include "fm10k_phy.h"
 #include "fm10k_eye.h"
 #include "hal_pfc_watchdog.h"
+#include "hal_qos.h"
 #include "fm10k_congestion_counters.h"
 #include "netlab/port_scope.h"
 #include "sdk_runtime_scope.h"
@@ -1869,6 +1870,16 @@ static int sdk_l3_runtime_dispatch(int sw, const struct sdk_op *op,
     }
 }
 
+static inline bool sdk_plan_has_mtu_step(const l2_apply_plan *plan) {
+    if (!plan || !plan->steps || plan->n_steps <= 0)
+        return false;
+    for (int i = 0; i < plan->n_steps; i++) {
+        if (plan->steps[i].type == L2_STEP_PORT_SET_MTU)
+            return true;
+    }
+    return false;
+}
+
 static int sdk_exec_op_dispatch_inner(int sw, struct sdk_op *op,
                           struct sdk_result *result) {
     switch (op->type) {
@@ -1911,9 +1922,13 @@ static int sdk_exec_op_dispatch_inner(int sw, struct sdk_op *op,
         case SDK_OP_PORT_SET_SPEED:
             return hal_port_set_speed(sw, op->args.port.port,
                                       op->args.port.speed);
-        case SDK_OP_PORT_SET_MTU:
-            return hal_port_set_mtu(sw, op->args.port.port,
-                                    op->args.port.mtu);
+        case SDK_OP_PORT_SET_MTU: {
+            int rc = hal_port_set_mtu(sw, op->args.port.port,
+                                      op->args.port.mtu);
+            if (rc == 0 && fm10k_native_profile())
+                rc = hal_qos_sync_mtu_table(sw, true);
+            return rc;
+        }
         case SDK_OP_VLAN_CREATE:
             return (int)fmCreateVlan((fm_int)sw, (fm_uint16)op->args.vlan.vid);
         case SDK_OP_VLAN_DELETE:
@@ -2070,7 +2085,7 @@ static int sdk_exec_op_dispatch_inner(int sw, struct sdk_op *op,
             return hal_l2_mcast_owner_format(
                 sw, op->args.l2_mcast_owner.buf,
                 op->args.l2_mcast_owner.buf_size) < 0 ? -1 : 0;
-        case SDK_OP_APPLY_L2_PLAN:
+        case SDK_OP_APPLY_L2_PLAN: {
             if (!op->args.apply_plan)
                 return -1;
             /*
@@ -2078,14 +2093,30 @@ static int sdk_exec_op_dispatch_inner(int sw, struct sdk_op *op,
              * reserve one 64 KiB sdk_result union per plan step on the
              * executor thread stack merely to discard it.
              */
-            return hal_apply_l2_plan(
+            int rc = hal_apply_l2_plan(
                 (fm_int)sw, op->args.apply_plan, NULL,
                 L2_PLAN_MAX_STEPS);
-        case SDK_OP_ROLLBACK_L2_PLAN:
+            if (rc == 0 && fm10k_native_profile() &&
+                sdk_plan_has_mtu_step(op->args.apply_plan)) {
+                int mtu_rc = hal_qos_sync_mtu_table(sw, true);
+                if (mtu_rc != 0)
+                    return NL_ERR_HW_STATE_OUT_OF_SYNC;
+            }
+            return rc;
+        }
+        case SDK_OP_ROLLBACK_L2_PLAN: {
             if (!op->args.apply_plan)
                 return -1;
-            return hal_rollback_l2_plan((fm_int)sw,
-                                        op->args.apply_plan);
+            int rc = hal_rollback_l2_plan((fm_int)sw,
+                                          op->args.apply_plan);
+            if (rc == 0 && fm10k_native_profile() &&
+                sdk_plan_has_mtu_step(op->args.apply_plan)) {
+                int mtu_rc = hal_qos_sync_mtu_table(sw, true);
+                if (mtu_rc != 0)
+                    return NL_ERR_HW_STATE_OUT_OF_SYNC;
+            }
+            return rc;
+        }
         case SDK_OP_COMMIT_MARK_SUCCESS:
             return hal_commit_mark_success(op->args.commit.tracker, op->args.commit.tx_id, "applied");
         case SDK_OP_COMMIT_MARK_FAILED:

@@ -57,6 +57,8 @@ class MockConfigd:
         self.pending = stored.get("pending")
         self.last_transaction = stored.get("last_transaction")
         self.degraded_ports: set[int] = set()
+        self.bpdu_guard_blocked: set[int] = set()
+        self.last_igmp_stats: dict[str, int | None] = {"igmpv3_ignored": 0, "reports": 0, "leaves": 0, "invalid": 0}
         if self.pending:
             self.last_transaction = {"job_id": self.pending["job_id"], "revision": self.revision,
                                      "state": "rolled_back"}
@@ -337,13 +339,56 @@ class MockConfigd:
         if feature == "fdb": return [dict(m.model_dump(), type="static", quality="simulated") for m in config.static_macs]
         if feature == "lldp": return []
         if feature == "lags": return [dict(l.model_dump(), state="simulated", synchronized=False) for l in config.lags]
-        if feature == "rstp": return {"enabled": config.rstp.enabled, "quality": "simulated", "ports": []}
+        if feature == "rstp":
+            from .platform_config import rstp_path_cost
+            ports = []
+            for port in sorted(config.active_ports()):
+                p = config.ports[port]
+                blocked = port in self.bpdu_guard_blocked
+                active_port = config.rstp.enabled and p.enabled
+                cost = p.path_cost or rstp_path_cost(config.speed(port))
+                ports.append({
+                    "interface": f"et-0/0/{port - 1}",
+                    "port": str(port),
+                    "enabled": str(active_port).lower(),
+                    "role": "disabled" if (not active_port or blocked) else "designated",
+                    "state": "discarding" if (not active_port or blocked) else "forwarding",
+                    "edge": str(p.edge).lower(),
+                    "path-cost": str(cost),
+                    "port-priority": str(p.port_priority),
+                    "guard-state": "blocked" if blocked else ("enabled" if p.bpdu_guard else ("edge" if p.edge else "off")),
+                    "guard_blocked": blocked,
+                    "block-reason": "bpdu-guard" if blocked else "none",
+                    "protocol-blocked": "false",
+                    "guard-last-error": "simulated BPDU guard block" if blocked else "-",
+                })
+            return {
+                "enabled": config.rstp.enabled,
+                "source": "simulator",
+                "quality": "simulated",
+                "attributes": {
+                    "protocol": "rstp" if config.rstp.enabled else "disabled",
+                    "bridge-id": f"{config.rstp.bridge_priority:04x}.02:10:84:00:00:01",
+                    "root-id": f"{config.rstp.bridge_priority:04x}.02:10:84:00:00:01",
+                    "root-port": "0",
+                    "root-path-cost": "0",
+                },
+                "ports": ports,
+            }
         if feature == "igmp": return [g.model_dump() for g in config.igmp.static_groups]
         return []
 
     def clear_fdb(self, port=None, vlan=None):
         self._step("clear_dynamic_fdb")
         return {"cleared": True, "port": port, "vlan": vlan, "mode": "mock"}
+
+    def clear_bpdu_guard(self, port: int):
+        with self.lock:
+            if type(port) is not int or not 1 <= port <= 24:
+                raise HardwareError("无效端口，范围必须为 1–24")
+            self.bpdu_guard_blocked.discard(port)
+            self._step("clear_bpdu_guard")
+            return {"ok": True, "port": port, "rstp": self.operational("rstp")}
 
     def close(self):
         # Timers are deliberately authority-owned; only simulated process exit

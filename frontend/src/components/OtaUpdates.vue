@@ -78,7 +78,7 @@ onUnmounted(() => { disposed = true; ++generation; clearInterval(timer) })
 <template>
   <section class="card ota-updates" aria-labelledby="ota-heading">
     <div class="card-heading"><div><h2 id="ota-heading">GitHub 在线升级</h2><p>检查稳定版本，配套更新原生交换服务与 Web 面板。</p></div><span class="tag" role="status">{{ label }}</span></div>
-    <div class="ota-version-row"><div><span>当前安装版本</span><strong class="mono">{{ state.current_version || currentVersion || '—' }}</strong></div><div><span>更新源</span><span class="ota-repository"><Github :size="15" />AAA404 / fm10k-controlpanel-public</span></div></div>
+    <div class="ota-version-row"><div><span>当前安装版本</span><strong class="mono">{{ state.current_version || currentVersion || '—' }}</strong></div><div><span>更新源</span><span class="ota-repository"><Github :size="15" />{{ state.repository || 'AAA404/fm10k-controlpanel-public' }}</span></div></div>
     <p class="body-copy" aria-live="polite">{{ state.message }}</p>
     <p v-if="visibleError" class="ota-error" role="alert">{{ visibleError }}</p>
     <div v-if="state.candidate" class="ota-candidate">

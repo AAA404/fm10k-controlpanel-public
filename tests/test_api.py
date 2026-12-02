@@ -204,3 +204,70 @@ def test_roce_draft_preview_confirm_and_stop_rollback(client):
     restored = client.get("/api/v1/config").json()["configuration"]
     assert restored["qos"]["roce"]["enabled"]
     assert restored["ports"]["13"]["tagged_vlans"] == [10]
+
+
+def test_bpdu_guard_clear_and_igmp_stats(client):
+    backend = client.app.state.service.backend
+    backend.bpdu_guard_blocked.add(1)
+    rstp = client.get("/api/v1/operational/rstp").json()["data"]
+    p1 = next(p for p in rstp["ports"] if p["port"] == "1")
+    assert p1["guard-state"] == "blocked" and p1["guard_blocked"] is True
+    token = client.headers.pop("x-csrf-token")
+    assert client.post("/api/v1/operational/rstp/clear-bpdu-guard", json={"port": 1}).status_code == 403
+    client.headers["x-csrf-token"] = token
+    assert client.post("/api/v1/operational/rstp/clear-bpdu-guard", json={"port": 25}).status_code == 422
+    assert client.post("/api/v1/operational/rstp/clear-bpdu-guard", json={"port": True}).status_code == 422
+    assert client.post("/api/v1/operational/rstp/clear-bpdu-guard", json={"port": 1, "extra": 1}).status_code == 422
+    cleared = client.post("/api/v1/operational/rstp/clear-bpdu-guard", json={"port": 1})
+    assert cleared.status_code == 200, cleared.text
+    body = cleared.json()
+    assert body["ok"] is True and body["port"] == 1
+    p1_after = next(p for p in body["rstp"]["ports"] if p["port"] == "1")
+    assert p1_after["guard_blocked"] is False and p1_after["guard-state"] != "blocked"
+    igmp = client.get("/api/v1/operational/igmp").json()
+    assert isinstance(igmp["data"], list) and igmp["stats"]["igmpv3_ignored"] == 0
+    roce = client.get("/api/v1/operational/roce").json()["data"]
+    assert roce["ecn"] == "unsupported"
+
+
+def test_timeout_handler_logs_resilience_and_update_install_lock_release(client, tmp_path, monkeypatch):
+    import threading
+    service = client.app.state.service
+    audit_path = tmp_path / "audit.jsonl"
+    assert audit_path.stat().st_mode & 0o777 == 0o600
+    with audit_path.open("a", encoding="utf-8") as stream:
+        stream.write("{broken-json\n")
+        stream.write("[1, 2, 3]\n")
+    logs = client.get("/api/v1/logs")
+    assert logs.status_code == 200
+    assert logs.json()["malformed_lines"] == 2
+    assert len(logs.json()["entries"]) >= 1
+
+    monkeypatch.setattr(service.scheduler, "call", lambda fn, timeout=30: (_ for _ in ()).throw(TimeoutError("slow ipc")))
+    response = client.get("/api/v1/operational/fdb")
+    assert response.status_code == 504 and response.json()["code"] == "timeout"
+
+    entered, release = threading.Event(), threading.Event()
+    class SlowUpdates:
+        def maintenance(self): return False
+        def request(self, action, body=None):
+            entered.set()
+            assert release.wait(3)
+            return {"state": "queued"}
+    monkeypatch.setattr(service.scheduler, "call", type(service.scheduler).call.__get__(service.scheduler))
+    app2 = create_app(state_dir=tmp_path / "ota-lock", update_client=SlowUpdates())
+    with TestClient(app2) as c2:
+        auth = c2.post("/api/v1/auth/setup", json={"username": "admin", "password": "correct-horse-123"}).json()
+        c2.headers["x-csrf-token"] = auth["csrf"]
+        result = {}
+        def do_install():
+            result["resp"] = c2.post("/api/v1/updates/install", json={"version": "0.2.7", "manifest_sha256": "a" * 64, "confirm_restart": True})
+        t = threading.Thread(target=do_install)
+        t.start()
+        assert entered.wait(2)
+        # Must NOT block on service.lock while update_client.request is inflight.
+        assert app2.state.service.lock.acquire(blocking=False)
+        app2.state.service.lock.release()
+        release.set()
+        t.join(timeout=3)
+        assert result["resp"].status_code == 202

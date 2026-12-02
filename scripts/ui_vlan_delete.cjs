@@ -18,10 +18,11 @@ c['vlans'] = [{'id': v, 'name': 'VLAN ' + str(v)} for v in (1, 10, 20, 30)]
 for p in ('1', '5'):
     c['ports'][p].update(enabled=True, vlan_mode='trunk', pvid=1, tagged_vlans=[10])
 c['ports']['9']['pvid'] = 30
+c['ports']['13'].update(enabled=True, pvid=10)
 c['lags'] = [{'name': 'ae3', 'members': [1, 5], 'mode': 'static'}]
 c['static_macs'] = [{'mac': '02:00:00:00:00:10', 'vlan': 10, 'port': 5}]
 c['igmp']['vlans'] = [10]
-c['igmp']['static_groups'] = [{'address': '239.1.1.1', 'vlan': 10, 'ports': [5]}]
+c['igmp']['static_groups'] = [{'address': '239.1.1.1', 'vlan': 10, 'ports': [13]}]
 print(SwitchConfiguration.model_validate(c).model_dump_json())
 `], { cwd: root, env, encoding: 'utf8' })
   assert.equal(seed.status, 0, seed.stderr)

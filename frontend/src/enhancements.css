@@ -355,3 +355,5 @@ fieldset{border:0;margin:0;padding:0;min-width:0}
   .control-recovery > span { flex-basis: calc(100% - 30px); }
   .control-recovery > button { margin-left: 25px; }
 }
+.tag.danger { color: #ab4d4d; background: #fbefef; }
+.tag-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }

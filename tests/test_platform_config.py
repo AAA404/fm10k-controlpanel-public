@@ -44,6 +44,10 @@ def test_fixed_boot_inventory_and_internal_ports_survive_mixed_modes():
     assert len(re.findall(r"^port .*role=external", profile, re.M)) == 24
     assert "port-index=27 logical-port=27" in profile
     assert "hw-resource-id=256 epl-port=0 lane=1" in profile
+    assert "name=et-0/0/0 " in profile and "rstp-cost=2000 " in profile
+    assert "name=et-0/0/1 " in profile and "rstp-cost=800 " in profile
+    assert "name=et-0/0/16 " in profile and "rstp-cost=500 " in profile
+    assert "name=et-0/0/4 " in profile and "rstp-cost=200 " in profile
     # SerDes polarity is anchored at the representative of each physical EPL.
     assert "portIndex.5.lane.3.lanePolarity" in sdk
     assert "portIndex.6.lane.3.lanePolarity" not in sdk

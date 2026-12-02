@@ -74,3 +74,50 @@ def test_clock_rollback_invalidates_cached_sensor_times(sampled_service):
     assert service.cache["sensors"]["quality"] == "valid"
     assert service.port_optics(1)["phy"]["quality"] == "stale"
     assert service._optics_cache[0]["phy"]["quality"] == "valid"
+
+
+def test_monotonic_draft_expiry_and_sampled_telemetry_survive_ntp_steps(tmp_path):
+    from fm10k_controlpanel.models import CommitRequest, Proposal, SwitchConfiguration
+    from fm10k_controlpanel.service import PanelError
+    from fm10k_controlpanel.simulator import MockConfigd
+
+    wall, mono = [1_700_000_000.0], [100.0]
+    backend = MockConfigd(tmp_path, clock=lambda: wall[0])
+    service = PanelService(backend, tmp_path, clock=lambda: wall[0], monotonic=lambda: mono[0])
+    try:
+        service.scheduler.call(service._sample)
+        # Forward and backward NTP wall-clock jumps must not falsely stale fresh samples.
+        wall[0] += 86400
+        mono[0] += 1.0
+        t1 = service.telemetry()
+        assert t1["ports"][0]["quality"] == "simulated"
+        assert t1["sensors"]["quality"] == "simulated"
+        wall[0] -= 172800
+        mono[0] += 1.0
+        t2 = service.telemetry()
+        assert t2["ports"][0]["quality"] == "simulated"
+        # Real monotonic age past threshold marks ports stale.
+        mono[0] += 5.0
+        assert service.telemetry()["ports"][0]["quality"] == "stale"
+
+        # Draft expiry uses monotonic time, immune to +1 day wall-clock jump.
+        cfg = SwitchConfiguration.model_validate(service.config()["configuration"])
+        cfg.ports[1].name = "ntp-test"
+        draft = service.preview(Proposal(expected_revision=1, configuration=cfg))
+        wall[0] += 86400
+        mono[0] += 10.0
+        job = service.commit(CommitRequest(draft_id=draft["id"]), "admin")
+        assert job["state"] == "queued"
+
+        # Expire a second draft by advancing monotonic time > 600s even if wall clock stepped backward.
+        service.scheduler.call(lambda: None)
+        service.finish(job["id"], "confirm", "admin")
+        cfg2 = SwitchConfiguration.model_validate(service.config()["configuration"])
+        cfg2.ports[1].name = "ntp-test-2"
+        draft2 = service.preview(Proposal(expected_revision=2, configuration=cfg2))
+        wall[0] -= 86400
+        mono[0] += 601.0
+        with pytest.raises(PanelError, match="过期"):
+            service.commit(CommitRequest(draft_id=draft2["id"]), "admin")
+    finally:
+        service.close()

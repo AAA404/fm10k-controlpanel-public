@@ -1,5 +1,6 @@
 /* Modified for fm10k-controlpanel; original import digests are in SOURCE_MANIFEST.json. */
 #include "netlab/hal.h"
+#include "hal_qos.h"
 #include "hal_pfc_watchdog.h"
 #include "netlab/hal_transaction_snapshot.h"
 #include "netlab/interface_id.h"
@@ -66,8 +67,7 @@ static fm_uint32 qos_source_for_trust(int trust_mode) {
     case HAL_QOS_TRUST_NONE:
         return FM_PORT_SWPRI_ISL_TAG;
     case HAL_QOS_TRUST_DSCP:
-        return FM_PORT_SWPRI_DSCP | FM_PORT_SWPRI_VPRI1 |
-               FM_PORT_SWPRI_ISL_TAG;
+        return FM_PORT_SWPRI_DSCP | FM_PORT_SWPRI_ISL_TAG;
     case HAL_QOS_TRUST_IEEE8021P:
     default:
         return FM_PORT_SWPRI_VPRI1 | FM_PORT_SWPRI_ISL_TAG;
@@ -80,7 +80,7 @@ static int qos_trust_from_source(fm_uint32 source, fm_bool dscp_pref) {
 
     if (data_sources == 0)
         return HAL_QOS_TRUST_NONE;
-    if ((source & FM_PORT_SWPRI_DSCP) && dscp_pref == TRUE)
+    if (data_sources == FM_PORT_SWPRI_DSCP && dscp_pref == TRUE)
         return HAL_QOS_TRUST_DSCP;
     return HAL_QOS_TRUST_IEEE8021P;
 }
@@ -488,6 +488,46 @@ int hal_qos_flow_control_global_get(int sw,
     return 0;
 }
 
+static int qos_resolve_physical_port(int sw, int port, int *physical) {
+    if (!physical || sw != 0 || port < 1 || port > 24 || !nl_ifid_is_user_port(port))
+        return FM_ERR_INVALID_STATE;
+    fm_portmask mask = {{0}};
+    fm_status st = fmGetLogicalPortAttribute((fm_int)sw, (fm_int)port,
+                                             FM_LPORT_DEST_MASK, &mask);
+    if (st != FM_OK)
+        return (int)st;
+    int found = -1;
+    for (int i = 0; i < FM_PORTMASK_NUM_BITS; i++) {
+        if (FM_PORTMASK_GET_BIT(&mask, i)) {
+            if (found >= 0 || i >= 48)
+                return FM_ERR_INVALID_STATE;
+            found = i;
+        }
+    }
+    if (found < 0)
+        return FM_ERR_INVALID_STATE;
+    *physical = found;
+    return FM_OK;
+}
+
+/* IES 4.3.2 fm10000GetPortQOS(FM_QOS_SHARED_PAUSE_ENABLE) shifts
+ * CM_SHARED_SMP_PAUSE_CFG by logical port instead of physPort, while
+ * fm10000SetPortQOS writes bit physPort. When logical != physical, read
+ * CM_SHARED_SMP_PAUSE_CFG (0xE60910/0xE60912) directly via physPort. */
+static int qos_shared_pause_enable_get(int sw, int port) {
+    int physical = -1;
+    if (qos_resolve_physical_port(sw, port, &physical) == FM_OK &&
+        physical != port) {
+        fm_uint64 cfg[2] = {0, 0};
+        fm_status st = fmReadUncachedUINT64Mult((fm_int)sw, 0xE60910U, 2, cfg);
+        if (st != FM_OK)
+            return NETLAB_QOS_UNSUPPORTED;
+        return (int)(((cfg[0] >> physical) & 1ULL) |
+                     (((cfg[1] >> physical) & 1ULL) << 1));
+    }
+    return get_port_qos_u32_attr(sw, port, FM_QOS_SHARED_PAUSE_ENABLE, 0);
+}
+
 int hal_qos_flow_control_get(int sw, int port,
                              hal_qos_flow_control_entry *entry) {
     if (!entry || port <= 0 || !nl_ifid_is_user_port(port))
@@ -515,7 +555,7 @@ int hal_qos_flow_control_get(int sw, int port,
     entry->smp_lossless_pause_mask =
         get_port_u32_attr(sw, port, FM_PORT_SMP_LOSSLESS_PAUSE);
     entry->shared_pause_enable_mask =
-        get_port_qos_u32_attr(sw, port, FM_QOS_SHARED_PAUSE_ENABLE, 0);
+        qos_shared_pause_enable_get(sw, port);
     entry->tx_pause_quanta =
         get_port_u32_attr(sw, port, FM_PORT_TX_PAUSE);
     entry->tx_pause_resend_time_ns =
@@ -530,17 +570,9 @@ int hal_qos_pause_state_get(int sw, hal_qos_flow_control_entry *entry) {
     entry->cnp_tc_usage = -1;
     entry->rx_class_mask_hardware = -1;
     for (int i = 0; i < 8; i++) entry->rx_pause_quanta[i] = -1;
-    if (sw != 0 || entry->port < 1 || entry->port > 24 || !nl_ifid_is_user_port(entry->port))
-        return entry->pause_state_status;
-    fm_portmask mask = {{0}};
-    fm_status st = fmGetLogicalPortAttribute(sw, entry->port, FM_LPORT_DEST_MASK, &mask);
-    if (st != FM_OK) return entry->pause_state_status = st;
     int physical = -1;
-    for (int i = 0; i < FM_PORTMASK_NUM_BITS; i++) if (FM_PORTMASK_GET_BIT(&mask, i)) {
-        if (physical >= 0 || i >= 48) return entry->pause_state_status;
-        physical = i;
-    }
-    if (physical < 0) return entry->pause_state_status;
+    fm_status st = (fm_status)qos_resolve_physical_port(sw, entry->port, &physical);
+    if (st != FM_OK) return entry->pause_state_status = st;
     /* FM10000 datasheet 333497-002 sections 11.20.2.28 and .31.
      * Fixed read-only observations. Never write CM_EGRESS_PAUSE_COUNT while
      * the sweeper runs. Each 64-bit read contains four independent classes. */
@@ -3289,6 +3321,71 @@ static fm_status qos_auto_pause_replay_switch_image(
     return FM_OK;
 }
 
+static int qos_user_ports_max_frame_get(int sw, fm_int *max_frame_out) {
+    fm_int ports[HAL_TRANSACTION_QOS_MAX_CARDINAL_PORTS];
+    fm_int count = 0;
+    fm_int max_frame = 0;
+    fm_status st;
+
+    if (!max_frame_out)
+        return FM_ERR_INVALID_ARGUMENT;
+    st = qos_auto_pause_cardinal_ports_get(sw, &count, ports);
+    if (st != FM_OK)
+        return (int)st;
+    for (fm_int i = 0; i < count; i++) {
+        fm_int frame = 0;
+        if (!nl_ifid_is_user_port((int)ports[i]))
+            continue;
+        st = fmGetPortAttribute((fm_int)sw, ports[i],
+                                FM_PORT_MAX_FRAME_SIZE, &frame);
+        if (st != FM_OK)
+            return (int)st;
+        if (frame <= 0 || frame > 16383)
+            return FM_ERR_INVALID_STATE;
+        if (frame > max_frame)
+            max_frame = frame;
+    }
+    if (max_frame <= 0)
+        return FM_ERR_INVALID_STATE;
+    *max_frame_out = max_frame;
+    return FM_OK;
+}
+
+static int qos_mtu_table_write_if_changed(int sw, fm_int max_frame,
+                                          bool *changed_out) {
+    bool changed = false;
+    fm_status st;
+
+    for (int i = 0; i < 8; i++) {
+        fm_mtuEntry entry = {.index = (fm_uint32)i};
+        st = fmGetSwitchAttribute((fm_int)sw, FM_MTU_LIST, &entry);
+        if (st != FM_OK)
+            return (int)st;
+        if (entry.mtu != (fm_uint32)max_frame)
+            changed = true;
+    }
+    if (changed_out)
+        *changed_out = changed;
+    if (!changed)
+        return FM_OK;
+    for (int i = 0; i < 8; i++) {
+        fm_mtuEntry entry = {.index = (fm_uint32)i,
+                             .mtu = (fm_uint32)max_frame};
+        st = fmSetSwitchAttribute((fm_int)sw, FM_MTU_LIST, &entry);
+        if (st != FM_OK)
+            return (int)st;
+    }
+    for (int i = 0; i < 8; i++) {
+        fm_mtuEntry actual = {.index = (fm_uint32)i};
+        st = fmGetSwitchAttribute((fm_int)sw, FM_MTU_LIST, &actual);
+        if (st != FM_OK)
+            return (int)st;
+        if (actual.mtu != (fm_uint32)max_frame)
+            return FM_ERR_INVALID_STATE;
+    }
+    return FM_OK;
+}
+
 int hal_qos_auto_pause_watermark_transaction_restore(
     int sw,
     const hal_qos_auto_pause_watermark_transaction_snapshot *snapshot) {
@@ -3321,8 +3418,14 @@ int hal_qos_auto_pause_watermark_transaction_restore(
             return FM_ERR_INVALID_STATE;
 
     if (snapshot->auto_pause_mode != 0) {
+        fm_int max_frame = 0;
         fm_bool enabled = TRUE;
 
+        if (qos_user_ports_max_frame_get(sw, &max_frame) == FM_OK) {
+            int mtu_rc = qos_mtu_table_write_if_changed(sw, max_frame, NULL);
+            if (mtu_rc != FM_OK)
+                return mtu_rc;
+        }
         /*
          * Re-run the SDK authority after all calculator inputs have been
          * restored.  Index zero deliberately preserves the current maps.
@@ -4080,29 +4183,80 @@ int hal_qos_watermark_owner_rollback(
     return 0;
 }
 
+int hal_qos_sync_mtu_table(int sw, bool reapply_overrides) {
+    fm_int max_frame = 0;
+    bool changed = false;
+    fm_bool automatic = FALSE;
+    fm_status st;
+    int rc = qos_user_ports_max_frame_get(sw, &max_frame);
+    if (rc != FM_OK)
+        return rc;
+    rc = qos_mtu_table_write_if_changed(sw, max_frame, &changed);
+    if (rc != FM_OK || !changed)
+        return rc;
+    st = fmGetSwitchQOS((fm_int)sw, FM_AUTO_PAUSE_MODE, 0, &automatic);
+    if (st != FM_OK)
+        return (int)st;
+    if (automatic == TRUE) {
+        st = fmSetSwitchQOS((fm_int)sw, FM_AUTO_PAUSE_MODE, 0, &automatic);
+        if (st != FM_OK)
+            return (int)st;
+        if (reapply_overrides) {
+            for (int i = 0; i < NETLAB_QOS_WATERMARK_CONFIG_MAX; i++) {
+                const qos_watermark_config_state *slot =
+                    &g_qos_watermark_config[i];
+                hal_qos_watermark_owner_args args;
+                int actual = NETLAB_QOS_UNSUPPORTED;
+                if (!slot->active)
+                    continue;
+                memset(&args, 0, sizeof(args));
+                args.scope = qos_watermark_attr_is_switch(slot->attr) ?
+                             HAL_QOS_WATERMARK_SCOPE_SWITCH :
+                             HAL_QOS_WATERMARK_SCOPE_PORT;
+                args.port = args.scope == HAL_QOS_WATERMARK_SCOPE_SWITCH ?
+                            0 : slot->port;
+                args.attr = slot->attr;
+                args.index = slot->index;
+                args.value = slot->value;
+                rc = qos_watermark_write_requested(sw, &args, slot->value,
+                                                   &actual);
+                if (rc != 0)
+                    return rc;
+            }
+        }
+    }
+    NL_LOG_INFO("qos mtu table synchronized max-frame=%d auto-pause=%d",
+                (int)max_frame, automatic == TRUE ? 1 : 0);
+    return FM_OK;
+}
+
 /* Read actual ASIC state before authorizing the static lossless class.
  * The pinned mixed profile reserves 49152 bytes per cardinal port. */
 int hal_qos_roce_buffer_ready(int sw) {
     fm_int ports[HAL_TRANSACTION_QOS_MAX_CARDINAL_PORTS], count = 0;
     fm_bool automatic = FALSE;
     fm_uint32 global = 0, on = 0, off = 0;
-    fm_int max_frame = 0;
+    fm_int max_frame = 0, port_max_frame = 0;
     fm_status st = fmGetSwitchQOS(sw, FM_AUTO_PAUSE_MODE, 0, &automatic);
     if (st != FM_OK) return st;
     if (!automatic) return FM_ERR_INVALID_STATE;
     st = qos_auto_pause_cardinal_ports_get(sw, &count, ports);
     if (st != FM_OK) return st;
     if (count > 30) return FM_ERR_INVALID_STATE;
-    /* Use the same eight-entry VLAN MTU table as IES SetAutoPauseMode.
-     * CPU/TE ports are cardinal ports too, but do not all expose EPL attrs. */
+    /* Use the same eight-entry VLAN MTU table as IES SetAutoPauseMode and
+     * verify it is synchronized with the actual user-port max frame size
+     * (never left at the IES 4.3.2 16383-byte boot default). */
     for (int i = 0; i < 8; i++) {
-        fm_mtuEntry entry = {.index = i};
+        fm_mtuEntry entry = {.index = (fm_uint32)i};
         st = fmGetSwitchAttribute(sw, FM_MTU_LIST, &entry);
         if (st != FM_OK) return st;
-        if (entry.mtu > 16384) return FM_ERR_INVALID_STATE;
+        if (entry.mtu > 16383) return FM_ERR_INVALID_STATE;
         if ((fm_int)entry.mtu > max_frame) max_frame = (fm_int)entry.mtu;
     }
     if (max_frame <= 0) return FM_ERR_INVALID_STATE;
+    int port_rc = qos_user_ports_max_frame_get(sw, &port_max_frame);
+    if (port_rc != FM_OK) return port_rc;
+    if (max_frame != port_max_frame) return FM_ERR_INVALID_STATE;
     st = fmGetSwitchQOS(sw, FM_QOS_PRIV_WM, 0, &global);
     if (st != FM_OK) return st;
     st = fmGetSwitchQOS(sw, FM_QOS_SHARED_PAUSE_ON_WM, 1, &on);
@@ -4130,7 +4284,9 @@ int hal_qos_tc_smp_set(int sw, int tc, int smp) {
     int actual = -1;
     if (tc < 0 || tc > 7 || smp < 0 || smp > 1) return FM_ERR_INVALID_ARGUMENT;
     if (smp) {
-        int status = hal_qos_roce_buffer_ready(sw);
+        int status = hal_qos_sync_mtu_table(sw, false);
+        if (status) return status;
+        status = hal_qos_roce_buffer_ready(sw);
         if (status) return status;
     }
     fm_uint32 value = smp ? FM_QOS_TC_SMP_1 : FM_QOS_TC_SMP_0;
@@ -4168,8 +4324,10 @@ int hal_qos_pfc_apply(int sw, int port, int rx_class_mask,
         return -1;
 
     if (lossless_smp_mask == 2) {
-        int ready = hal_qos_roce_buffer_ready(sw), smp = -1;
+        int ready = hal_qos_sync_mtu_table(sw, false), smp = -1;
         fm_uint32 pc = 0;
+        if (ready) return ready;
+        ready = hal_qos_roce_buffer_ready(sw);
         if (ready) return ready;
         ready = hal_qos_tc_smp_get(sw, 3, &smp);
         if (ready) return ready;

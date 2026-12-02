@@ -77,6 +77,7 @@ class TimeManager:
                 "service_status": unit.get("StatusText", ""), "message": explanation}
 
     def write_config(self, data):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.config.with_suffix(".new")
         with temporary.open("wb") as stream:
             os.fchmod(stream.fileno(), 0o644)

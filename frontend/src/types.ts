@@ -112,6 +112,7 @@ export interface RoceOperational {
   tc_smp_map: string[]; smp_usage_bytes?: (number|null)[];
   ports: { port: number; selected: boolean; configuration_matches?: boolean; link: string;
     state_quality?: string; counter_quality?: string; pc3_smp?: number|null;
+    rx_class_mask?: number|null; tx_class_mask?: number|null; rx_class_mask_hardware?: number|null;
     quality?: string; tc3_usage_bytes: number|null; rx_smp0_usage_bytes?: number|null; rx_smp1_usage_bytes?: number|null;
     cnp_usage_bytes?: number|null;
     watchdog?: {supported:boolean; enabled:boolean; phase:string; quality:string;
@@ -121,4 +122,44 @@ export interface RoceOperational {
     counters: Record<string, number|null> }[];
   shared_watermarks?: Record<string,string>[];
   watermarks?: { port: number; partitions: Record<string,string>[]; traffic_classes: Record<string,string>[] }[];
+}
+
+export interface RstpOperationalPort {
+  port?: number | string;
+  interface?: string;
+  enabled?: boolean | string;
+  role?: string;
+  state?: string;
+  edge?: boolean | string;
+  'path-cost'?: number | string;
+  'port-priority'?: number | string;
+  'guard-state'?: string;
+  guard_blocked?: boolean;
+  'block-reason'?: string;
+  'protocol-blocked'?: boolean | string;
+  'rx-bpdus'?: number | string;
+  'tx-bpdus'?: number | string;
+  'guard-last-error'?: string;
+  [key: string]: unknown;
+}
+
+export interface RstpOperational {
+  source?: string;
+  quality?: string;
+  enabled?: boolean;
+  attributes?: Record<string, string>;
+  ports: RstpOperationalPort[];
+}
+
+export interface RstpClearBpduGuardResponse {
+  ok: boolean;
+  port: number;
+  rstp: RstpOperational;
+}
+
+export interface IgmpOperationalStats {
+  igmpv3_ignored: number | null;
+  reports: number | null;
+  leaves: number | null;
+  invalid: number | null;
 }

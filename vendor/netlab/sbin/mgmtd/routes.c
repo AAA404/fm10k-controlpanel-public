@@ -180,6 +180,8 @@ bool mgmtd_panel_request_allowed(const nl_conn *conn, const mgmtd_route *route) 
         return route->method == NL_SWITCHD_DYNAMIC_MAC_CLEAR ||
                route->method == NL_SWITCHD_FM10K_FAN_MANUAL ||
                route->method == NL_SWITCHD_FM10K_EYE_CONTROL;
+    if (route->daemon_id == NL_DAEMON_STPD)
+        return route->method == NL_STPD_CLEAR_BPDU_GUARD;
     return false;
 }
 

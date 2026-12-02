@@ -1,4 +1,6 @@
+/* Modified for fm10k-controlpanel; original import digests are in SOURCE_MANIFEST.json. */
 #include "netlab/daemon.h"
+#include "netlab/error.h"
 #include "netlab/interface_id.h"
 #include "netlab/ipc.h"
 #include "netlab/log.h"
@@ -75,9 +77,17 @@ typedef struct {
     sensor_state board_sensors[CHASSISD_BOARD_MAX_SENSORS];
     int board_sensor_count;
     time_t board_last_poll;
+    u64 board_last_poll_ms;
+    bool has_board_last_poll_ms;
     time_t last_poll;
+    u64 last_poll_ms;
+    bool has_last_poll_ms;
     u64 poll_generation;
     u64 last_poll_duration_ms;
+    bool switchd_sensors_unsupported;
+    bool switchd_temp_unsupported;
+    bool board_env_unsupported;
+    bool native_skip_logged;
     pthread_mutex_t lock;
     pthread_mutex_t poll_lock;
     pthread_cond_t poll_cond;
@@ -87,6 +97,28 @@ typedef struct {
 } chassisd_ctx;
 
 static chassisd_ctx g_chassis;
+
+static bool chassisd_native_mode(void) {
+    const char *native = getenv("NETLAB_FM10K_NATIVE");
+    return native && strcmp(native, "1") == 0;
+}
+
+static int init_monotonic_cond(pthread_cond_t *cond) {
+#ifdef __APPLE__
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    int rc;
+
+    if (pthread_condattr_init(&attr) != 0)
+        return -1;
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0)
+        rc = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return rc;
+#endif
+}
 
 static u64 monotonic_ms(void) {
     struct timespec now;
@@ -308,85 +340,118 @@ static void poll_switchd_sensors(sensor_state *sensors, int *sensor_count,
     int before = *sensor_count;
     float temp_c = 0.0f;
     sensor_state sensor;
+    const char *switchd_sock;
 
     memset(source, 0, sizeof(*source));
-    source->present = access(SWITCHD_SOCKET, F_OK) == 0;
+    if (chassisd_native_mode()) {
+        if (!g_chassis.native_skip_logged) {
+            g_chassis.native_skip_logged = true;
+            NL_LOG_INFO("chassisd: skipping legacy switchd sensor RPCs in FM10K native mode");
+        }
+        return;
+    }
+    if (g_chassis.switchd_sensors_unsupported &&
+        g_chassis.switchd_temp_unsupported)
+        return;
+    switchd_sock = nl_ipc_socket_path_from_env("NETLAB_SWITCHD_SOCKET",
+                                               SWITCHD_SOCKET);
+    source->present = access(switchd_sock, F_OK) == 0;
     if (!source->present)
         return;
 
-    rn = nl_rpc_call_ex(
-        SWITCHD_SOCKET, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
-        NL_SWITCHD_SWITCH_SENSORS_GET, 0,
-                        (const u8 *)"", 0, (u8 *)xml, sizeof(xml),
-                        12000, &ec);
-    if (rn > 0) {
-        source->reachable = true;
-        xml[sizeof(xml) - 1] = '\0';
-    }
-    if (rn > 0 && ec == 0) {
-        const char *p = xml;
-
-        while ((p = strstr(p, "<sensor ")) != NULL) {
-            const char *end = strchr(p, '>');
-            char tag[512];
-            char label[96];
-            char sensor_class[32];
-            char valid[8];
-            char value[64];
-            char *parse_end = NULL;
-            float parsed = 0.0f;
-            size_t len;
-
-            if (!end)
-                break;
-            len = (size_t)(end - p + 1);
-            if (len >= sizeof(tag))
-                len = sizeof(tag) - 1;
-            memcpy(tag, p, len);
-            tag[len] = '\0';
-            p = end + 1;
-
-            if (!extract_attr(tag, "label", label, sizeof(label)) ||
-                !extract_attr(tag, "class", sensor_class,
-                              sizeof(sensor_class)) ||
-                !extract_attr(tag, "valid", valid, sizeof(valid)) ||
-                !extract_attr(tag, "value", value, sizeof(value)))
-                continue;
-            if (strcmp(valid, "1") != 0)
-                continue;
-            parsed = strtof(value, &parse_end);
-            if (parse_end == value)
-                continue;
-
-            init_sensor(&sensor, "switchd-sbus", sensor_class, label);
-            if (strcmp(sensor_class, "temperature") == 0) {
-                if (parsed < -50.0f || parsed > 130.0f)
-                    continue;
-                sensor.has_temp = true;
-                sensor.temp_c = parsed;
-            } else if (strcmp(sensor_class, "voltage") == 0) {
-                if (parsed < 0.0f || parsed > 20.0f)
-                    continue;
-                sensor.has_voltage = true;
-                sensor.voltage_v = parsed;
-            } else {
-                continue;
+    if (!g_chassis.switchd_sensors_unsupported) {
+        rn = nl_rpc_call_ex(
+            switchd_sock, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
+            NL_SWITCHD_SWITCH_SENSORS_GET, 0,
+            (const u8 *)"", 0, (u8 *)xml, sizeof(xml),
+            12000, &ec);
+        if (ec == NL_ERR_CAPABILITY_INSUFFICIENT) {
+            g_chassis.switchd_sensors_unsupported = true;
+            NL_LOG_INFO("chassisd: switchd does not support SWITCH_SENSORS_GET; disabling poll");
+        } else {
+            if (rn > 0) {
+                source->reachable = true;
+                xml[sizeof(xml) - 1] = '\0';
             }
-            add_sensor(sensors, sensor_count, &sensor);
+            if (rn > 0 && ec == 0) {
+                const char *p = xml;
+
+                while ((p = strstr(p, "<sensor ")) != NULL) {
+                    const char *end = strchr(p, '>');
+                    char tag[512];
+                    char label[96];
+                    char sensor_class[32];
+                    char valid[8];
+                    char value[64];
+                    char *parse_end = NULL;
+                    float parsed = 0.0f;
+                    size_t len;
+
+                    if (!end)
+                        break;
+                    len = (size_t)(end - p + 1);
+                    if (len >= sizeof(tag))
+                        len = sizeof(tag) - 1;
+                    memcpy(tag, p, len);
+                    tag[len] = '\0';
+                    p = end + 1;
+
+                    if (!extract_attr(tag, "label", label, sizeof(label)) ||
+                        !extract_attr(tag, "class", sensor_class,
+                                      sizeof(sensor_class)) ||
+                        !extract_attr(tag, "valid", valid, sizeof(valid)) ||
+                        !extract_attr(tag, "value", value, sizeof(value)))
+                        continue;
+                    if (strcmp(valid, "1") != 0)
+                        continue;
+                    parsed = strtof(value, &parse_end);
+                    if (parse_end == value)
+                        continue;
+
+                    init_sensor(&sensor, "switchd-sbus", sensor_class, label);
+                    if (strcmp(sensor_class, "temperature") == 0) {
+                        if (parsed < -50.0f || parsed > 130.0f)
+                            continue;
+                        sensor.has_temp = true;
+                        sensor.temp_c = parsed;
+                    } else if (strcmp(sensor_class, "voltage") == 0) {
+                        if (parsed < 0.0f || parsed > 20.0f)
+                            continue;
+                        sensor.has_voltage = true;
+                        sensor.voltage_v = parsed;
+                    } else {
+                        continue;
+                    }
+                    add_sensor(sensors, sensor_count, &sensor);
+                }
+                source->sensor_count = *sensor_count - before;
+                source->available_count = source->sensor_count;
+                if (source->sensor_count > 0)
+                    return;
+            }
         }
-        source->sensor_count = *sensor_count - before;
-        source->available_count = source->sensor_count;
-        if (source->sensor_count > 0)
-            return;
+    }
+
+    if (g_chassis.switchd_temp_unsupported) {
+        if (g_chassis.switchd_sensors_unsupported)
+            source->present = false;
+        return;
     }
 
     memset(xml, 0, sizeof(xml));
     ec = 0;
     rn = nl_rpc_call_ex(
-        SWITCHD_SOCKET, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
+        switchd_sock, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
         NL_SWITCHD_TEMPERATURE_GET, 0,
-                        (const u8 *)"", 0, (u8 *)xml, sizeof(xml),
-                        3000, &ec);
+        (const u8 *)"", 0, (u8 *)xml, sizeof(xml),
+        3000, &ec);
+    if (ec == NL_ERR_CAPABILITY_INSUFFICIENT) {
+        g_chassis.switchd_temp_unsupported = true;
+        NL_LOG_INFO("chassisd: switchd does not support TEMPERATURE_GET; disabling poll");
+        if (g_chassis.switchd_sensors_unsupported)
+            source->present = false;
+        return;
+    }
     if (rn <= 0 || ec != 0)
         return;
     source->reachable = true;
@@ -411,17 +476,28 @@ static void poll_board_i2c_sensors(sensor_state *sensors, int *sensor_count,
     int rn;
     int before = *sensor_count;
     nl_board_profile board;
+    const char *switchd_sock;
 
     memset(source, 0, sizeof(*source));
+    if (chassisd_native_mode() || g_chassis.board_env_unsupported)
+        return;
     memset(&board, 0, sizeof(board));
+    switchd_sock = nl_ipc_socket_path_from_env("NETLAB_SWITCHD_SOCKET",
+                                               SWITCHD_SOCKET);
     source->present = nl_platform_board_get(&board) &&
-                      access(SWITCHD_SOCKET, F_OK) == 0;
+                      access(switchd_sock, F_OK) == 0;
     if (!source->present)
         return;
     rn = nl_rpc_call_ex(
-        SWITCHD_SOCKET, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
+        switchd_sock, NL_DAEMON_CHASSISD, NL_DAEMON_SWITCHD,
         NL_SWITCHD_BOARD_ENV_GET, 0, NULL, 0, (u8 *)xml, sizeof(xml),
         15000, &ec);
+    if (ec == NL_ERR_CAPABILITY_INSUFFICIENT) {
+        g_chassis.board_env_unsupported = true;
+        source->present = false;
+        NL_LOG_INFO("chassisd: switchd does not support BOARD_ENV_GET; disabling poll");
+        return;
+    }
     if (rn <= 0)
         return;
     source->reachable = true;
@@ -730,8 +806,10 @@ static void poll_sensors(void) {
     poll_switchd_sensors(sensors, &sensor_count, &switchd);
     poll_hwmon_sensors(sensors, &sensor_count, &sysfs);
     pthread_mutex_lock(&g_chassis.lock);
-    board_due = !g_chassis.board_last_poll ||
-        now - g_chassis.board_last_poll >= CHASSISD_BOARD_POLL_INTERVAL_SEC;
+    board_due = !g_chassis.has_board_last_poll_ms ||
+        (started_ms >= g_chassis.board_last_poll_ms &&
+         started_ms - g_chassis.board_last_poll_ms >=
+             (u64)CHASSISD_BOARD_POLL_INTERVAL_SEC * 1000ULL);
     board_i2c = g_chassis.board_i2c;
     board_sensor_count = g_chassis.board_sensor_count;
     memcpy(board_sensors, g_chassis.board_sensors, sizeof(board_sensors));
@@ -757,8 +835,12 @@ static void poll_sensors(void) {
                sizeof(g_chassis.board_sensors));
         g_chassis.board_sensor_count = board_sensor_count;
         g_chassis.board_last_poll = now;
+        g_chassis.board_last_poll_ms = finished_ms;
+        g_chassis.has_board_last_poll_ms = true;
     }
     g_chassis.last_poll = time(NULL);
+    g_chassis.last_poll_ms = finished_ms;
+    g_chassis.has_last_poll_ms = true;
     g_chassis.poll_generation++;
     g_chassis.last_poll_duration_ms =
         finished_ms >= started_ms ? finished_ms - started_ms : 0;
@@ -769,8 +851,6 @@ static void *chassisd_poll_main(void *arg) {
     chassisd_ctx *state = arg;
 
     for (;;) {
-        struct timespec deadline;
-
         pthread_mutex_lock(&state->poll_lock);
         if (!state->poll_running) {
             pthread_mutex_unlock(&state->poll_lock);
@@ -782,10 +862,19 @@ static void *chassisd_poll_main(void *arg) {
 
         pthread_mutex_lock(&state->poll_lock);
         if (state->poll_running) {
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += CHASSISD_POLL_INTERVAL_SEC;
-            (void)pthread_cond_timedwait(&state->poll_cond,
-                                         &state->poll_lock, &deadline);
+#ifdef __APPLE__
+            struct timespec rel = { .tv_sec = CHASSISD_POLL_INTERVAL_SEC,
+                                    .tv_nsec = 0 };
+            (void)pthread_cond_timedwait_relative_np(&state->poll_cond,
+                                                     &state->poll_lock, &rel);
+#else
+            struct timespec deadline;
+            if (clock_gettime(CLOCK_MONOTONIC, &deadline) == 0) {
+                deadline.tv_sec += CHASSISD_POLL_INTERVAL_SEC;
+                (void)pthread_cond_timedwait(&state->poll_cond,
+                                             &state->poll_lock, &deadline);
+            }
+#endif
         }
         bool running = state->poll_running;
         pthread_mutex_unlock(&state->poll_lock);
@@ -873,12 +962,13 @@ static int build_chassis_xml(char *buf, int buf_sz) {
     int off = 0;
     char chassis_name[64];
     char serial[64];
-    time_t now = time(NULL);
+    u64 now_ms = monotonic_ms();
     long age;
     bool stale;
 
     pthread_mutex_lock(&g_chassis.lock);
-    age = g_chassis.last_poll ? (long)(now - g_chassis.last_poll) : -1L;
+    age = g_chassis.has_last_poll_ms && now_ms >= g_chassis.last_poll_ms ?
+        (long)((now_ms - g_chassis.last_poll_ms) / 1000ULL) : -1L;
     stale = age < 0 || age > CHASSISD_STALE_AFTER_SEC;
     get_chassis_identity(chassis_name, sizeof(chassis_name),
                          serial, sizeof(serial));
@@ -949,9 +1039,17 @@ static int chassisd_dispatch(nl_conn *conn, nl_msg_hdr *msg, void *ctx) {
 static int chassisd_on_init(void *ctx) {
     (void)ctx;
     memset(&g_chassis, 0, sizeof(g_chassis));
-    pthread_mutex_init(&g_chassis.lock, NULL);
-    pthread_mutex_init(&g_chassis.poll_lock, NULL);
-    pthread_cond_init(&g_chassis.poll_cond, NULL);
+    if (pthread_mutex_init(&g_chassis.lock, NULL) != 0)
+        return -1;
+    if (pthread_mutex_init(&g_chassis.poll_lock, NULL) != 0) {
+        pthread_mutex_destroy(&g_chassis.lock);
+        return -1;
+    }
+    if (init_monotonic_cond(&g_chassis.poll_cond) != 0) {
+        pthread_mutex_destroy(&g_chassis.poll_lock);
+        pthread_mutex_destroy(&g_chassis.lock);
+        return -1;
+    }
     g_chassis.poll_running = true;
     if (pthread_create(&g_chassis.poll_thread, NULL,
                        chassisd_poll_main, &g_chassis) != 0) {

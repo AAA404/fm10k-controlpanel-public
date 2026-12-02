@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -18,9 +19,31 @@ from .host_sensors import AtomTemperature
 from .optics import decode_phy
 from .roce_monitor import RoceMonitor
 
-CONFIGD, SWITCHD = 2, 7
+CONFIGD, SWITCHD, STPD = 2, 7, 16
 SNAPSHOT, VALIDATE, APPLY, CONFIRM, ROLLBACK, RECOVER = 19, 20, 21, 22, 23, 24
 BOARD_TELEMETRY, FAN_MANUAL = 132, 133
+STPD_CLEAR_BPDU_GUARD = 2
+
+_SESSION_MODULES: dict[str, object] = {}
+_SESSION_LOCK = threading.Lock()
+
+
+def _load_session_module(path: Path):
+    key = str(path.resolve())
+    module = _SESSION_MODULES.get(key)
+    if module is not None:
+        return module
+    with _SESSION_LOCK:
+        module = _SESSION_MODULES.get(key)
+        if module is not None:
+            return module
+        spec = importlib.util.spec_from_file_location("fm10k_netlab_session", path)
+        if spec is None or spec.loader is None:
+            raise HardwareError("无法加载 NetLab 的受信 IPC 客户端")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SESSION_MODULES[key] = module
+        return module
 
 
 class NetlabBackend:
@@ -34,6 +57,7 @@ class NetlabBackend:
         self.contract = {}
         self.host_temperature = AtomTemperature()
         self.roce_monitor = RoceMonitor()
+        self.last_igmp_stats: dict[str, int | None] | None = None
 
     def _connect(self):
         if self.transport is not None:
@@ -44,9 +68,7 @@ class NetlabBackend:
         path = root / "bin/cli/session.py"
         if not path.is_file():
             raise HardwareError("缺少 NetLab 的受信 IPC 客户端")
-        spec = importlib.util.spec_from_file_location("fm10k_netlab_session", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = _load_session_module(path)
         session = module.CliSession()
         if not session.connect():
             raise HardwareError("无法连接 mgmtd；请检查原生服务、套接字权限和身份代理")
@@ -323,7 +345,9 @@ class NetlabBackend:
                                "synchronized": synchronized, "members": members})
             return result
         if feature == "rstp":
-            return {"source": "stpd", "quality": "valid", "ports": [dict(p.attrib) for p in root.findall(".//port")],
+            ports = [{**dict(p.attrib), "guard_blocked": p.get("guard-state") == "blocked"}
+                     for p in root.findall(".//port")]
+            return {"source": "stpd", "quality": "valid", "ports": ports,
                     "attributes": dict(root.attrib)}
         if feature == "igmp":
             if root.get("recovery-state") == "retrying":
@@ -331,6 +355,17 @@ class NetlabBackend:
             hardware = root.find("./multicast-owner")
             if hardware is not None and hardware.get("status") not in (None, "ok"):
                 raise HardwareError("IGMP 硬件成员回读不可用，不能确认缓存成员已安装")
+            def _opt_int(value):
+                try:
+                    return int(value) if value is not None else None
+                except (ValueError, TypeError):
+                    return None
+            self.last_igmp_stats = {
+                "igmpv3_ignored": _opt_int(root.get("igmpv3-ignored")),
+                "reports": _opt_int(root.get("reports")),
+                "leaves": _opt_int(root.get("leaves")),
+                "invalid": _opt_int(root.get("invalid")),
+            }
             groups = {}
             def get_group(vlan, address):
                 key = (int(vlan), address)
@@ -386,6 +421,12 @@ class NetlabBackend:
             fields.append(f"vid={int(vlan)}")
         result = self._rpc(SWITCHD, 53, " ".join(fields).encode())
         return {"mode": self.mode, "native_result": result.decode("utf-8")}
+
+    def clear_bpdu_guard(self, port: int):
+        if type(port) is not int or not 1 <= port <= 24:
+            raise HardwareError("无效端口，范围必须为 1–24")
+        self._rpc(STPD, STPD_CLEAR_BPDU_GUARD, f"interface=et-0/0/{port - 1}".encode("ascii"), timeout=15000)
+        return {"ok": True, "port": port, "rstp": self.operational("rstp")}
 
     def close(self):
         if self.transport is not None:

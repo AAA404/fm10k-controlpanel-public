@@ -286,3 +286,30 @@ def test_sensor_cache_requires_active_profile_and_preserves_unbound_status(profi
     fixture.reported_profile = next(name for name in PROFILES if name != profile)
     with pytest.raises(HardwareError, match="Profile"):
         native.sensors()
+
+
+def test_native_bpdu_guard_clear_and_igmpv3_stats():
+    calls = []
+    class StpdTransport:
+        def send_request(self, service, method, payload=b"", **kwargs):
+            calls.append((service, method, payload))
+            if (service, method) == (16, 2):
+                return 0, 24, b"BPDU guard cleared on P3"
+            if (service, method) == (16, 3):
+                xml = b'<stp-state protocol="rstp" bridge-id="8000.02:10:84:00:00:01"><port interface="et-0/0/2" port="3" role="designated" state="forwarding" guard-state="enabled"/></stp-state>'
+                return 0, len(xml), xml
+            if (service, method) == (14, 9):
+                xml = b'<igmp-snooping enabled="true" reports="5" leaves="1" invalid="2" igmpv3-ignored="17"/>'
+                return 0, len(xml), xml
+            raise AssertionError((service, method))
+        def close(self):
+            pass
+
+    native = NetlabBackend(StpdTransport())
+    result = native.clear_bpdu_guard(3)
+    assert result["ok"] is True and result["port"] == 3
+    assert result["rstp"]["ports"][0]["guard_blocked"] is False
+    assert calls[:2] == [(16, 2, b"interface=et-0/0/2"), (16, 3, b"")]
+    groups = native.operational("igmp")
+    assert groups == []
+    assert native.last_igmp_stats == {"igmpv3_ignored": 17, "reports": 5, "leaves": 1, "invalid": 2}

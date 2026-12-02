@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Activity, ArrowDownToLine, ArrowRight, Cable, Check, ChevronRight, CircleHelp, Cpu, Download, Fan, FileDiff, GitBranch, LayoutDashboard, Layers, LoaderCircle, LogOut, RefreshCw, Router, Save, Settings2, ShieldCheck, Thermometer, Upload, X } from 'lucide-vue-next'
-import { api, ApiError, setCsrf } from './api'
-import type { Configuration, Job, PortGroup, PortTelemetry } from './types'
+import { api, ApiError, clearBpduGuard, setCsrf } from './api'
+import type { Configuration, IgmpOperationalStats, Job, PortTelemetry, RstpOperational, RstpOperationalPort } from './types'
 import PortGroups from './components/PortGroups.vue'
 import PortGroupChanges from './components/PortGroupChanges.vue'
 import FanCurveEditor from './components/FanCurveEditor.vue'
@@ -11,6 +11,7 @@ import OtaUpdates from './components/OtaUpdates.vue'
 import RoceSettings from './components/RoceSettings.vue'
 import TimeSettings from './components/TimeSettings.vue'
 import { useAutoDismiss } from './composables/useAutoDismiss'
+import { activePortIds, groupBase, parsePositiveIntList } from './portModes'
 import { advanceSampleClock } from './portTelemetry'
 import { sensorQuality } from './sensorTelemetry'
 
@@ -32,6 +33,7 @@ const cfg = ref<Configuration>(), saved = ref(''), revision = ref(1)
 const appliedConfiguration = computed<Configuration|undefined>(() => saved.value ? JSON.parse(saved.value) : undefined)
 const telemetry = ref<any>({ ports: [], sensors: { temperatures: [], fan: {} }, optics: [] })
 const caps = ref<any>({}), system = ref<any>({}), logs = ref<any[]>([]), operational = ref<any>(null)
+const operationalStats = ref<IgmpOperationalStats|null>(null)
 const updateStatus = ref<any>({enabled:false,state:'reserved'})
 const nativeIntegration = computed(() => telemetry.value.native_integration || caps.value.native_integration || {})
 const basic100g = computed(() => nativeIntegration.value['startup-mode'] === 'basic100g')
@@ -103,12 +105,13 @@ let refreshGeneration = 0
 let operationalGeneration = 0
 let operationalDue = 0
 const operationalFeature = () => ({ 'MAC 地址表': 'fdb', 'LLDP': 'lldp', '链路聚合': 'lags', 'RSTP': 'rstp', 'IGMP': 'igmp', 'RDMA / RoCE': 'roce' } as Record<string, string>)[l2tab.value]
-watch(revision, () => { ++operationalGeneration; operational.value = null; operationalState.value = 'idle'; operationalDue = 0 })
+watch(revision, () => { ++operationalGeneration; operational.value = null; operationalStats.value = null; operationalState.value = 'idle'; operationalDue = 0 })
 const dirty = computed(() => cfg.value && JSON.stringify(cfg.value) !== saved.value)
 const stormControllers = computed(() => Object.values(cfg.value?.ports || {}).reduce((n, p) => n + Number(p.ingress_kbps > 0) + Object.values(p.storm).filter(rate => rate > 0).length, 0))
 const title = computed(() => nav.find(item => item.id === page.value)?.label || '')
 const ports = computed<PortTelemetry[]>(() => telemetry.value.ports || [])
 const activePorts = computed(() => ports.value.filter(p => p.active))
+const draftActivePorts = computed(() => activePortIds(cfg.value?.groups || []))
 const upPorts = computed(() => activePorts.value.filter(p => p.link === 'up').length)
 const nominal = computed(() => (cfg.value?.groups || []).reduce((sum, g) => sum + (g.mode === 'split' ? g.lane_speeds.reduce((a, b) => a + Number(b), 0) : Number.parseInt(g.mode)), 0))
 const core = computed(() => telemetry.value.sensors?.temperatures?.find((s: any) => s.id === 'fm10840_core'))
@@ -143,11 +146,78 @@ const quality = (value: string) => ({ simulated: '模拟数据', valid: '有效'
 const tachDiagnostic = (value: string) => ({ ok: '测速正常', read_failed: '测速读取失败', tach_disabled: '测速输入未启用', controller_standby: '风扇控制器处于待机', unsupported_clock: '测速时钟模式待校准', no_signal: '未检测到测速脉冲，请核对转接线测速针脚', cpld_unavailable: '使用控制器直读测速', cpld_mismatch: '缓存读数不一致，使用控制器直读测速' }[value] || value)
 const stateLabel = (state: string) => ({ queued: '等待执行', running: '执行中', awaiting_confirmation: '等待确认', done: '已完成', failed: '执行失败', rolled_back: '已回滚' }[state] || state)
 const numbers = (event: Event) => {
-  const text = (event.target as HTMLInputElement).value.trim()
-  if (!text) return []
-  return text.split(/[,，\s]+/).map(Number)
+  const input = event.target as HTMLInputElement
+  const parsed = parsePositiveIntList(input.value)
+  input.value = parsed.join(',')
+  return parsed
 }
-function portGroupBase(group: PortGroup) { return [0,1,2,5,6,7].indexOf(group.epl) * 4 + 1 }
+const portGroupBase = groupBase
+let nextLagKey = 1
+const lagKeys = new WeakMap<object, number>()
+function lagKey(lag: object): number {
+  let key = lagKeys.get(lag)
+  if (key === undefined) { key = nextLagKey++; lagKeys.set(lag, key) }
+  return key
+}
+const rstpOperational = computed<RstpOperational|null>(() =>
+  l2tab.value === 'RSTP' && operational.value && !Array.isArray(operational.value)
+    ? operational.value as RstpOperational
+    : null
+)
+function rstpPortNumber(port: RstpOperationalPort): number | null {
+  const numeric = typeof port.port === 'number' ? port.port :
+    typeof port.port === 'string' && /^\d+$/.test(port.port) ? Number(port.port) : null
+  if (numeric !== null && numeric >= 1 && numeric <= 24) return numeric
+  const match = typeof port.interface === 'string' ? /^et-0\/0\/(\d+)$/.exec(port.interface) : null
+  if (match) {
+    const id = Number(match[1]) + 1
+    if (id >= 1 && id <= 24) return id
+  }
+  return null
+}
+function rstpPortLabel(port: RstpOperationalPort): string {
+  const id = rstpPortNumber(port)
+  return id !== null ? `P${id}` : String(port.interface || port.port || '—')
+}
+function rstpGuardBlocked(port: RstpOperationalPort): boolean {
+  return port.guard_blocked === true || port['guard-state'] === 'blocked'
+}
+const rstpBlockedPorts = computed(() => (rstpOperational.value?.ports || []).filter(rstpGuardBlocked))
+const rstpRoleLabel = (role?: string) => ({
+  root: '根端口 (Root)',
+  designated: '指定端口 (Designated)',
+  alternate: '替代端口 (Alternate)',
+  backup: '备份端口 (Backup)',
+  disabled: '已禁用',
+}[String(role || '').toLowerCase()] || (role ? String(role) : '—'))
+const rstpStateLabel = (state?: string) => ({
+  forwarding: '转发 (Forwarding)',
+  learning: '学习 (Learning)',
+  discarding: '丢弃 (Discarding)',
+  blocking: '阻塞 (Blocking)',
+  disabled: '已禁用',
+}[String(state || '').toLowerCase()] || (state ? String(state) : '—'))
+const rstpRootPortLabel = (rootPort?: string) => {
+  if (!rootPort || rootPort === '0') return '无（本机为根桥）'
+  return /^\d+$/.test(rootPort) ? `P${rootPort}` : rootPort
+}
+const clearingBpduPort = ref<number|null>(null)
+async function recoverBpduGuard(port: number) {
+  if (!writesReady.value || busy.value || clearingBpduPort.value !== null) return
+  clearingBpduPort.value = port
+  try {
+    await guard(async () => {
+      const result = await clearBpduGuard(port)
+      if (l2tab.value === 'RSTP') {
+        operational.value = result.rstp
+        operationalState.value = 'loaded'
+      }
+      showNotice(`已解除 P${result.port} 的 BPDU Guard 阻断状态。`)
+    })
+  } finally {
+    clearingBpduPort.value = null
+  }
+}
 function navigate(id: string) {
   page.value = id; mobileNav.value = false
   if (id === 'logs') guard(async () => { logs.value = (await api('/logs')).entries })
@@ -218,6 +288,7 @@ async function closeTransaction() {
 function expireSession() {
   ++refreshGeneration; ++operationalGeneration
   setCsrf(''); authenticated.value = false; cfg.value = undefined
+  operational.value = null; operationalStats.value = null; operationalState.value = 'idle'
   job.value = null; transactionVisible.value = false; preview.value = null
   transactionStarted.value = 0; showNotice(); showError()
   password.value = ''
@@ -326,7 +397,7 @@ async function loadOperational() { await readOperational(false) }
 async function readOperational(background: boolean) {
   const request = ++operationalGeneration
   const feature = operationalFeature(), requestedRevision = revision.value
-  if (!background) operational.value = null
+  if (!background) { operational.value = null; operationalStats.value = null }
   operationalState.value = feature ? 'loading' : 'idle'
   const current = () => request === operationalGeneration && authenticated.value &&
     page.value === 'l2' && operationalFeature() === feature && revision.value === requestedRevision
@@ -335,10 +406,11 @@ async function readOperational(background: boolean) {
       const result = await api('/operational/' + feature)
       if (current()) {
         operational.value = feature === 'roce' ? {...result.data, server_time:result.server_time} : result.data
+        operationalStats.value = feature === 'igmp' ? (result.stats ?? null) : null
         operationalState.value = 'loaded'
       }
     } catch (e) {
-      if (current()) { operational.value = null; operationalState.value = 'error'; if (!background) throw e }
+      if (current()) { operational.value = null; operationalStats.value = null; operationalState.value = 'error'; if (!background) throw e }
     } finally {
       if (current()) operationalDue = performance.now() + 10000
     }
@@ -488,14 +560,78 @@ onUnmounted(() => {
           <section v-if="page === 'l2'" class="stack">
             <div class="tabs" role="tablist"><button v-for="tab in l2tabs" :key="tab" role="tab" :aria-selected="l2tab === tab" :class="{ active: l2tab === tab }" @click="l2tab = tab; loadOperational()">{{ tab }}</button></div>
             <section v-if="l2tab === 'VLAN'" class="card"><div class="card-heading"><div><h2>802.1Q VLAN</h2><p>Access / Trunk、PVID、Native VLAN 与 Tagged 成员在端口配置中设置。</p></div><span class="tag">{{ cfg.vlans.length }} 个 VLAN</span></div><div class="inline-form"><label>VLAN ID<input v-model.number="newVlan" type="number" min="1" max="4094" /></label><label>名称<input v-model="newVlanName" maxlength="64" placeholder="例如：业务网络" /></label><button class="secondary" @click="addVlan">添加 VLAN</button></div><div class="table-wrap"><table><thead><tr><th>VLAN ID</th><th>名称</th><th>Untagged / Native</th><th>Tagged</th><th></th></tr></thead><tbody><tr v-for="v in cfg.vlans" :key="v.id"><td class="mono">{{ v.id }}</td><td><input v-model="v.name" maxlength="64" aria-label="VLAN 名称" /></td><td>{{ Object.entries(cfg.ports).filter(([,p]) => p.pvid === v.id).map(([id]) => 'P' + id).join(', ') || '—' }}</td><td>{{ Object.entries(cfg.ports).filter(([,p]) => p.tagged_vlans.includes(v.id)).map(([id]) => 'P' + id).join(', ') || '—' }}</td><td><button class="text-button destructive" :disabled="busy" :aria-label="'删除 VLAN ' + v.id" @click="deleteVlan(v.id)">删除</button></td></tr></tbody></table></div></section>
-            <section v-if="l2tab === 'MAC 地址表'" class="card"><div class="card-heading"><div><h2>MAC 地址表</h2><p>静态条目经配置事务写入；清理操作仅删除动态学习条目。</p></div><button class="secondary" @click="loadOperational"><RefreshCw :size="15" />刷新</button></div><div class="inline-form"><label>老化时间（秒）<input v-model.number="cfg.mac_aging_seconds" type="number" min="10" max="1000000" /></label><label>查询<input v-model="fdbFilter" placeholder="MAC / VLAN / 端口" /></label></div><div class="table-wrap"><table><thead><tr><th>MAC</th><th>VLAN</th><th>接口</th><th>类型</th><th>老化状态</th></tr></thead><tbody><tr v-for="(m,i) in filteredFdb" :key="i"><td class="mono">{{ m.mac }}</td><td>{{ m.vlan }}</td><td>{{ fdbPortLabel(m) }}</td><td>{{ m.type }}</td><td>{{ fdbAgeLabel(m) }}</td></tr><tr v-if="!filteredFdb.length"><td colspan="5" class="empty">{{ operationalState === 'loading' ? '正在读取 MAC 地址表…' : operationalState === 'error' ? 'MAC 地址表读取失败，请刷新重试' : '暂无匹配的已学习条目' }}</td></tr></tbody></table></div><div class="subsection"><h3>静态 MAC 配置</h3><div v-for="(m,i) in cfg.static_macs" :key="i" class="inline-form"><label>MAC<input v-model="m.mac" placeholder="02:00:00:00:00:01" /></label><label>VLAN<input v-model.number="m.vlan" type="number" min="1" max="4094" /></label><label>端口<input v-model.number="m.port" type="number" min="1" max="24" /></label><button class="text-button destructive" @click="cfg.static_macs.splice(i,1)">删除</button></div><button class="secondary" @click="cfg.static_macs.push({ mac: '', vlan: 1, port: 1 })">添加静态条目</button></div><div class="subsection"><h3>清理动态条目</h3><div class="inline-form"><label>端口<select v-model="clearPort"><option :value="null">全部端口</option><option v-for="p in activePorts" :key="p.id" :value="p.id">P{{ p.id }}</option></select></label><label>VLAN<select v-model="clearVlan"><option :value="null">全部 VLAN</option><option v-for="v in cfg.vlans" :key="v.id" :value="v.id">{{ v.id }}</option></select></label><button class="secondary" :disabled="busy" @click="guard(async () => { job = await api('/fdb/clear', { port: clearPort, vlan: clearVlan }) })">清理动态 MAC</button></div></div></section>
-            <section v-if="l2tab === '链路聚合'" class="card"><div class="card-heading"><div><h2>链路聚合 / LACP</h2><p>成员速率、MTU 和 VLAN 配置必须一致。此处组合独立以太网端口。</p></div><button class="secondary" @click="addLag">添加 LAG</button></div><div v-if="!cfg.lags.length" class="empty"><GitBranch :size="28" /><h3>尚未配置聚合组</h3><p>通过 LACP 或静态 LAG 提供链路冗余与负载分担。</p></div><div v-for="(lag,i) in cfg.lags" :key="lag.name" class="subsection"><div class="inline-form"><label>聚合接口<input v-model="lag.name" pattern="ae[0-9]+" /></label><label>模式<select v-model="lag.mode"><option value="active">LACP 主动</option><option value="passive">LACP 被动</option><option value="static">静态 LAG</option></select></label><label>成员端口<input :value="lag.members.join(',')" placeholder="1,5" @change="lag.members = numbers($event)" /></label><label>最少链路<input v-model.number="lag.minimum_links" type="number" min="1" max="16" /></label><label>周期<select v-model="lag.periodic"><option value="fast">快速（1 秒）</option><option value="slow">慢速（30 秒）</option></select></label><button class="text-button destructive" @click="cfg.lags.splice(i,1)">删除</button></div></div><div v-if="Array.isArray(operational) && operational.length" class="subsection"><h3>运行状态</h3><div v-for="lag in operational" :key="lag.name" class="definition-row"><span>{{ lag.name }}</span><span>{{ lag.state }} · {{ lag.mode === 'static' ? '静态聚合' : lag.synchronized == null ? '同步状态不可用' : lag.synchronized ? '已同步' : '未同步' }}</span></div></div></section>
-            <section v-if="l2tab === 'RSTP'" class="card"><div class="card-heading"><div><h2>快速生成树</h2><p>环路保护与拓扑收敛。边缘端口和 BPDU 保护在端口配置中调整。</p></div></div><div class="form-grid"><label class="check"><input v-model="cfg.rstp.enabled" type="checkbox" />启用 RSTP</label><label>桥优先级<select v-model.number="cfg.rstp.bridge_priority"><option v-for="n in 16" :key="n" :value="(n-1)*4096">{{ (n-1)*4096 }}</option></select></label></div><div class="table-wrap"><table><thead><tr><th>端口</th><th>边缘端口</th><th>BPDU 保护</th><th>路径开销（0=自动）</th><th>端口优先级</th></tr></thead><tbody><tr v-for="p in activePorts" :key="p.id"><td>P{{ p.id }}</td><td><input v-model="cfg.ports[p.id]!.edge" type="checkbox" :aria-label="'P'+p.id+' 边缘端口'" /></td><td><input v-model="cfg.ports[p.id]!.bpdu_guard" type="checkbox" :aria-label="'P'+p.id+' BPDU 保护'" /></td><td><input v-model.number="cfg.ports[p.id]!.path_cost" type="number" min="0" max="200000000" aria-label="路径开销" /></td><td><input v-model.number="cfg.ports[p.id]!.port_priority" type="number" min="0" max="240" step="16" aria-label="端口优先级" /></td></tr></tbody></table></div><p class="footnote">协议状态以原生服务回读为准；模拟模式不产生真实 BPDU。</p></section>
-            <section v-if="l2tab === 'LLDP'" class="card"><div class="card-heading"><div><h2>邻居发现</h2><p>逐端口开关可在端口配置中设置。邻居记录保留真实入口端口。</p></div><button class="secondary" @click="loadOperational">刷新邻居</button></div><div class="form-grid"><label class="check"><input v-model="cfg.lldp.enabled" type="checkbox" />启用 LLDP 收发</label><label>发送间隔（秒）<input v-model.number="cfg.lldp.transmit_interval" type="number" min="5" max="3600" /></label><label>保持倍数<input v-model.number="cfg.lldp.hold_multiplier" type="number" min="2" max="10" /></label></div><div class="table-wrap"><table><thead><tr><th>本地端口</th><th>远端设备</th><th>远端端口</th><th>剩余时间</th></tr></thead><tbody><tr v-for="(n,i) in (Array.isArray(operational) ? operational : [])" :key="i"><td>{{ n.port || n.local_port }}</td><td>{{ n.system_name || n.chassis_id }}</td><td>{{ n.port_id }}</td><td>{{ n.ttl }}s</td></tr><tr v-if="!operational?.length"><td class="empty" colspan="4">暂无 LLDP 邻居</td></tr></tbody></table></div></section>
-            <section v-if="l2tab === 'IGMP'" class="card"><div class="card-heading"><div><h2>IGMP Snooping v1 / v2</h2><p>网络中需要已有查询器。fast-leave 默认关闭，仅用于明确的直连接收端口。</p></div></div><div class="form-grid"><label class="check"><input v-model="cfg.igmp.enabled" type="checkbox" />启用 IGMP Snooping</label><label>侦听 VLAN<input :value="cfg.igmp.vlans.join(',')" placeholder="10,20" @change="cfg.igmp.vlans = numbers($event)" /></label><label>路由器端口<input :value="cfg.igmp.router_ports.join(',')" placeholder="1,5" @change="cfg.igmp.router_ports = numbers($event)" /></label><label>成员老化时间（秒）<input v-model.number="cfg.igmp.membership_timeout" type="number" min="10" max="3600" /></label><label>fast-leave 端口<input :value="cfg.igmp.fast_leave_ports.join(',')" placeholder="默认不启用" @change="cfg.igmp.fast_leave_ports = numbers($event)" /></label></div><div class="subsection"><h3>静态组播</h3><div v-for="(g,i) in cfg.igmp.static_groups" :key="i" class="inline-form"><label>组地址<input v-model="g.address" placeholder="239.1.1.1" /></label><label>VLAN<input v-model.number="g.vlan" type="number" min="1" max="4094" /></label><label>成员端口<input :value="g.ports.join(',')" @change="g.ports = numbers($event)" /></label><button class="text-button destructive" @click="cfg.igmp.static_groups.splice(i,1)">删除</button></div><button class="secondary" @click="cfg.igmp.static_groups.push({ address: '', vlan: 1, ports: [] })">添加静态组播</button></div><div class="subsection"><h3>已知组成员</h3><div v-for="(g,i) in (Array.isArray(operational) ? operational : [])" :key="i" class="definition-row"><span>{{ g.address }} / VLAN {{ g.vlan }}</span><span>成员：{{ (g.listener_ports ?? g.ports)?.join(', ') || '无' }}<template v-if="g.pending_listener_ports?.length"> · 待确认成员：{{ g.pending_listener_ports.join(', ') }}</template><template v-if="g.retiring_listener_ports?.length"> · 待清理成员：{{ g.retiring_listener_ports.join(', ') }}</template><template v-if="g.router_ports?.length"> · 路由器：{{ g.router_ports.join(', ') }}</template><template v-if="g.pending_router_ports?.length"> · 待处理：{{ g.pending_router_ports.join(', ') }}</template></span></div><p v-if="!operational?.length" class="muted">暂无组成员</p></div></section>
+            <section v-if="l2tab === 'MAC 地址表'" class="card"><div class="card-heading"><div><h2>MAC 地址表</h2><p>静态条目经配置事务写入；清理操作仅删除动态学习条目。</p></div><button class="secondary" @click="loadOperational"><RefreshCw :size="15" />刷新</button></div><div class="inline-form"><label>老化时间（秒）<input v-model.number="cfg.mac_aging_seconds" type="number" min="10" max="1000000" /></label><label>查询<input v-model="fdbFilter" placeholder="MAC / VLAN / 端口" /></label></div><div class="table-wrap"><table><thead><tr><th>MAC</th><th>VLAN</th><th>接口</th><th>类型</th><th>老化状态</th></tr></thead><tbody><tr v-for="(m,i) in filteredFdb" :key="i"><td class="mono">{{ m.mac }}</td><td>{{ m.vlan }}</td><td>{{ fdbPortLabel(m) }}</td><td>{{ m.type }}</td><td>{{ fdbAgeLabel(m) }}</td></tr><tr v-if="!filteredFdb.length"><td colspan="5" class="empty">{{ operationalState === 'loading' ? '正在读取 MAC 地址表…' : operationalState === 'error' ? 'MAC 地址表读取失败，请刷新重试' : '暂无匹配的已学习条目' }}</td></tr></tbody></table></div><div class="subsection"><h3>静态 MAC 配置</h3><div v-for="(m,i) in cfg.static_macs" :key="i" class="inline-form"><label>MAC<input v-model="m.mac" placeholder="02:00:00:00:00:01" /></label><label>VLAN<input v-model.number="m.vlan" type="number" min="1" max="4094" /></label><label>端口<input v-model.number="m.port" type="number" min="1" max="24" /></label><button class="text-button destructive" @click="cfg.static_macs.splice(i,1)">删除</button></div><button class="secondary" @click="cfg.static_macs.push({ mac: '', vlan: 1, port: 1 })">添加静态条目</button></div><div class="subsection"><h3>清理动态条目</h3><div class="inline-form"><label>端口<select v-model="clearPort"><option :value="null">全部端口</option><option v-for="id in draftActivePorts" :key="id" :value="id">P{{ id }}</option></select></label><label>VLAN<select v-model="clearVlan"><option :value="null">全部 VLAN</option><option v-for="v in cfg.vlans" :key="v.id" :value="v.id">{{ v.id }}</option></select></label><button class="secondary" :disabled="busy" @click="guard(async () => { job = await api('/fdb/clear', { port: clearPort, vlan: clearVlan }) })">清理动态 MAC</button></div></div></section>
+            <section v-if="l2tab === '链路聚合'" class="card"><div class="card-heading"><div><h2>链路聚合 / LACP</h2><p>成员速率、MTU 和 VLAN 配置必须一致。此处组合独立以太网端口。</p></div><div class="inline-actions"><button class="secondary" :disabled="operationalState === 'loading'" @click="loadOperational"><RefreshCw :size="15" />刷新聚合</button><button class="secondary" @click="addLag">添加 LAG</button></div></div><div v-if="!cfg.lags.length" class="empty"><GitBranch :size="28" /><h3>尚未配置聚合组</h3><p>通过 LACP 或静态 LAG 提供链路冗余与负载分担。</p></div><div v-for="(lag,i) in cfg.lags" :key="lagKey(lag)" class="subsection"><div class="inline-form"><label>聚合接口<input v-model="lag.name" pattern="ae[0-9]+" /></label><label>模式<select v-model="lag.mode"><option value="active">LACP 主动</option><option value="passive">LACP 被动</option><option value="static">静态 LAG</option></select></label><label>成员端口<input :value="lag.members.join(',')" placeholder="1,5" @change="lag.members = numbers($event)" /></label><label>最少链路<input v-model.number="lag.minimum_links" type="number" min="1" max="16" /></label><label>周期<select v-model="lag.periodic"><option value="fast">快速（1 秒）</option><option value="slow">慢速（30 秒）</option></select></label><button class="text-button destructive" @click="cfg.lags.splice(i,1)">删除</button></div></div><div class="subsection"><h3>运行状态</h3><p v-if="operationalState === 'loading'" class="muted">正在读取聚合运行状态…</p><div v-else-if="operationalState === 'error'" class="alert danger" role="alert"><span>聚合运行状态读取失败，请刷新重试。</span><button class="secondary" @click="loadOperational">重试</button></div><template v-else-if="Array.isArray(operational) && operational.length"><div v-for="lag in operational" :key="lag.name" class="definition-row"><span>{{ lag.name }}</span><span>{{ lag.state }} · {{ lag.mode === 'static' ? '静态聚合' : lag.synchronized == null ? '同步状态不可用' : lag.synchronized ? '已同步' : '未同步' }}</span></div></template><p v-else class="muted">暂无聚合运行状态</p></div></section>
+            <section v-if="l2tab === 'RSTP'" class="card">
+              <div class="card-heading"><div><h2>快速生成树</h2><p>环路保护与拓扑收敛。边缘端口和 BPDU 保护可在此或端口配置中调整。</p></div><button class="secondary" :disabled="operationalState === 'loading'" @click="loadOperational"><RefreshCw :size="15" />刷新 RSTP</button></div>
+              <div class="form-grid"><label class="check"><input v-model="cfg.rstp.enabled" type="checkbox" />启用 RSTP</label><label>桥优先级<select v-model.number="cfg.rstp.bridge_priority"><option v-for="n in 16" :key="n" :value="(n-1)*4096">{{ (n-1)*4096 }}</option></select></label></div>
+              <div class="table-wrap"><table><thead><tr><th>端口</th><th>边缘端口</th><th>BPDU 保护</th><th>路径开销（0=自动）</th><th>端口优先级</th></tr></thead><tbody><tr v-for="id in draftActivePorts" :key="id"><td>P{{ id }}</td><td><input v-model="cfg.ports[id]!.edge" type="checkbox" :aria-label="'P'+id+' 边缘端口'" /></td><td><input v-model="cfg.ports[id]!.bpdu_guard" type="checkbox" :aria-label="'P'+id+' BPDU 保护'" /></td><td><input v-model.number="cfg.ports[id]!.path_cost" type="number" min="0" max="200000000" aria-label="路径开销" /></td><td><input v-model.number="cfg.ports[id]!.port_priority" type="number" min="0" max="240" step="16" aria-label="端口优先级" /></td></tr></tbody></table></div>
+              <div class="subsection">
+                <h3>运行状态</h3>
+                <p v-if="operationalState === 'loading'" class="muted">正在读取 RSTP 运行状态…</p>
+                <div v-else-if="operationalState === 'error'" class="alert danger" role="alert"><span>RSTP 运行状态读取失败，请刷新重试。</span><button class="secondary" @click="loadOperational">重试</button></div>
+                <template v-else-if="rstpOperational">
+                  <div v-if="rstpOperational.attributes" class="subsection">
+                    <div class="definition-row"><span>协议</span><span class="mono">{{ rstpOperational.attributes.protocol || 'rstp' }}</span></div>
+                    <div class="definition-row"><span>本机桥 ID</span><span class="mono">{{ rstpOperational.attributes['bridge-id'] || '—' }}</span></div>
+                    <div class="definition-row"><span>根桥 ID</span><span class="mono">{{ rstpOperational.attributes['root-id'] || '—' }}<template v-if="rstpOperational.attributes['bridge-id'] && rstpOperational.attributes['bridge-id'] === rstpOperational.attributes['root-id']">（本机为根桥）</template></span></div>
+                    <div class="definition-row"><span>根端口 / 根路径开销</span><span>{{ rstpRootPortLabel(rstpOperational.attributes['root-port']) }} · 开销 {{ rstpOperational.attributes['root-path-cost'] ?? '0' }}</span></div>
+                  </div>
+                  <p v-else-if="rstpOperational.quality === 'simulated'" class="footnote">模拟模式（{{ rstpOperational.enabled ? '已启用' : '已关闭' }}），不产生真实 BPDU。</p>
+                  <div v-if="rstpBlockedPorts.length" class="alert danger" role="alert"><span>检测到 {{ rstpBlockedPorts.length }} 个端口触发 BPDU Guard 阻断（{{ rstpBlockedPorts.map(rstpPortLabel).join('、') }}）。确认对端不再发送 BPDU 后，可在下表解除阻断。</span></div>
+                  <div class="table-wrap"><table><thead><tr><th>端口</th><th>角色</th><th>转发状态</th><th>BPDU Guard</th><th>路径开销 / 优先级</th><th>BPDU 收/发</th><th>操作</th></tr></thead><tbody>
+                    <tr v-for="(p,i) in rstpOperational.ports" :key="String(p.interface || p.port || i)">
+                      <td>{{ rstpPortLabel(p) }}</td>
+                      <td>{{ rstpRoleLabel(p.role) }}</td>
+                      <td>{{ rstpStateLabel(p.state) }}<small v-if="p['block-reason'] && p['block-reason'] !== 'none'"> · {{ p['block-reason'] }}</small></td>
+                      <td><span v-if="rstpGuardBlocked(p)" class="tag danger" role="status">BPDU Guard 阻断</span><span v-else-if="p['guard-state'] === 'enabled'" class="tag">已启用</span><span v-else>{{ p['guard-state'] || '关闭' }}</span><small v-if="rstpGuardBlocked(p) && p['guard-last-error'] && p['guard-last-error'] !== '-'"> {{ p['guard-last-error'] }}</small></td>
+                      <td class="mono">{{ p['path-cost'] ?? '—' }} / {{ p['port-priority'] ?? '—' }}</td>
+                      <td class="mono">{{ p['rx-bpdus'] ?? '—' }} / {{ p['tx-bpdus'] ?? '—' }}</td>
+                      <td><button v-if="rstpGuardBlocked(p) && rstpPortNumber(p) !== null" class="secondary" :disabled="!writesReady || busy || clearingBpduPort !== null" @click="recoverBpduGuard(rstpPortNumber(p)!)">{{ clearingBpduPort === rstpPortNumber(p) ? '解除中…' : '解除 BPDU Guard' }}</button><span v-else class="muted">—</span></td>
+                    </tr>
+                    <tr v-if="!rstpOperational.ports.length"><td colspan="7" class="empty">暂无 RSTP 端口运行状态</td></tr>
+                  </tbody></table></div>
+                </template>
+                <p v-else class="muted">暂无 RSTP 运行状态</p>
+              </div>
+              <p class="footnote">协议状态以原生服务回读为准；模拟模式不产生真实 BPDU。</p>
+            </section>
+            <section v-if="l2tab === 'LLDP'" class="card"><div class="card-heading"><div><h2>邻居发现</h2><p>逐端口开关可在端口配置中设置。邻居记录保留真实入口端口。</p></div><button class="secondary" :disabled="operationalState === 'loading'" @click="loadOperational"><RefreshCw :size="15" />刷新邻居</button></div><div class="form-grid"><label class="check"><input v-model="cfg.lldp.enabled" type="checkbox" />启用 LLDP 收发</label><label>发送间隔（秒）<input v-model.number="cfg.lldp.transmit_interval" type="number" min="5" max="3600" /></label><label>保持倍数<input v-model.number="cfg.lldp.hold_multiplier" type="number" min="2" max="10" /></label></div><div v-if="operationalState === 'error'" class="alert danger" role="alert"><span>LLDP 邻居读取失败，请刷新重试。</span><button class="secondary" @click="loadOperational">重试</button></div><div class="table-wrap"><table><thead><tr><th>本地端口</th><th>远端设备</th><th>远端端口</th><th>剩余时间</th></tr></thead><tbody><tr v-for="(n,i) in (Array.isArray(operational) ? operational : [])" :key="i"><td>{{ n.port || n.local_port }}</td><td>{{ n.system_name || n.chassis_id }}</td><td>{{ n.port_id }}</td><td>{{ n.ttl }}s</td></tr><tr v-if="!operational?.length"><td class="empty" colspan="4">{{ operationalState === 'loading' ? '正在读取 LLDP 邻居…' : operationalState === 'error' ? 'LLDP 邻居读取失败，请刷新重试' : '暂无 LLDP 邻居' }}</td></tr></tbody></table></div></section>
+            <section v-if="l2tab === 'IGMP'" class="card">
+              <div class="card-heading"><div><h2>IGMP Snooping v1 / v2</h2><p>网络中需要已有查询器。fast-leave 默认关闭，仅用于明确的直连接收端口。</p></div><button class="secondary" :disabled="operationalState === 'loading'" @click="loadOperational"><RefreshCw :size="15" />刷新 IGMP</button></div>
+              <div class="form-grid"><label class="check"><input v-model="cfg.igmp.enabled" type="checkbox" />启用 IGMP Snooping</label><label>侦听 VLAN<input :value="cfg.igmp.vlans.join(',')" placeholder="10,20" @change="cfg.igmp.vlans = numbers($event)" /></label><label>路由器端口<input :value="cfg.igmp.router_ports.join(',')" placeholder="1,5" @change="cfg.igmp.router_ports = numbers($event)" /></label><label>成员老化时间（秒）<input v-model.number="cfg.igmp.membership_timeout" type="number" min="10" max="3600" /></label><label>fast-leave 端口<input :value="cfg.igmp.fast_leave_ports.join(',')" placeholder="默认不启用" @change="cfg.igmp.fast_leave_ports = numbers($event)" /></label></div>
+              <div class="subsection"><h3>静态组播</h3><div v-for="(g,i) in cfg.igmp.static_groups" :key="i" class="inline-form"><label>组地址<input v-model="g.address" placeholder="239.1.1.1" /></label><label>VLAN<input v-model.number="g.vlan" type="number" min="1" max="4094" /></label><label>成员端口<input :value="g.ports.join(',')" @change="g.ports = numbers($event)" /></label><button class="text-button destructive" @click="cfg.igmp.static_groups.splice(i,1)">删除</button></div><button class="secondary" @click="cfg.igmp.static_groups.push({ address: '', vlan: 1, ports: [] })">添加静态组播</button></div>
+              <div class="subsection">
+                <h3>已知组成员</h3>
+                <p v-if="operationalState === 'loading'" class="muted">正在读取 IGMP 运行状态…</p>
+                <div v-else-if="operationalState === 'error'" class="alert danger" role="alert"><span>IGMP 运行状态读取失败，请刷新重试。</span><button class="secondary" @click="loadOperational">重试</button></div>
+                <template v-else>
+                  <template v-if="operationalStats">
+                    <div v-if="(operationalStats.igmpv3_ignored ?? 0) > 0" class="alert warning" role="status"><span>已忽略 {{ operationalStats.igmpv3_ignored }} 个不支持的 IGMPv3 报告报文。当前仅支持 IGMP v1/v2，请确认网络中存在 IGMPv2 查询器或将主机回退到 IGMPv2。</span></div>
+                    <div class="definition-row"><span>协议报文统计</span><span class="mono">报告 {{ operationalStats.reports ?? '—' }} · 离开 {{ operationalStats.leaves ?? '—' }} · 无效 {{ operationalStats.invalid ?? '—' }} · IGMPv3 忽略 {{ operationalStats.igmpv3_ignored ?? '—' }}</span></div>
+                  </template>
+                  <div v-for="(g,i) in (Array.isArray(operational) ? operational : [])" :key="i" class="definition-row"><span>{{ g.address }} / VLAN {{ g.vlan }}</span><span>成员：{{ (g.listener_ports ?? g.ports)?.join(', ') || '无' }}<template v-if="g.pending_listener_ports?.length"> · 待确认成员：{{ g.pending_listener_ports.join(', ') }}</template><template v-if="g.retiring_listener_ports?.length"> · 待清理成员：{{ g.retiring_listener_ports.join(', ') }}</template><template v-if="g.router_ports?.length"> · 路由器：{{ g.router_ports.join(', ') }}</template><template v-if="g.pending_router_ports?.length"> · 待处理：{{ g.pending_router_ports.join(', ') }}</template></span></div>
+                  <p v-if="!operational?.length" class="muted">暂无组成员</p>
+                </template>
+              </div>
+            </section>
             <RoceSettings v-if="l2tab === 'RDMA / RoCE'" :configuration="cfg" :applied="appliedConfiguration" :revision="revision" :capabilities="caps.roce" :ports="ports" :disabled="!writesReady || busy || ['queued','running','awaiting_confirmation'].includes(job?.state || '')" :job="job" :operational="operational" @preview="makePreview" :loading="operationalState === 'loading'" :failed="operationalState === 'error'" @refresh="loadOperational" />
-            <section v-if="l2tab === '流量管理'" class="card"><div class="card-heading"><div><h2>优先级与队列调度</h2><p>端口限速与三类风暴抑制在端口配置中设置。入口限速和每类风暴抑制各占一个控制器；当前配置 {{ stormControllers }} / {{ caps.storm_control?.controller_capacity || 16 }}。0 为关闭，启用时至少 22000 kbps，实际阈值由硬件量化。</p></div></div><div class="form-grid"><p v-if="cfg.qos.roce.enabled" class="body-copy">RoCE 已保留数据优先级 3 → TC3{{ cfg.qos.roce.classification === 'dscp' ? '、CNP 优先级 6 → TC7' : '' }}；分类冲突由统一校验拦截。<button class="text-button" @click="l2tab='RDMA / RoCE'">打开 RDMA / RoCE</button></p><label>信任模式<select v-model="cfg.qos.trust"><option value="none">不信任（默认优先级）</option><option value="ieee-802.1p">802.1p</option></select></label><label>默认优先级<input v-model.number="cfg.qos.default_priority" type="number" min="0" max="7" /></label><label>调度算法<select v-model="cfg.qos.scheduler"><option value="drr">DRR 加权轮询</option><option value="strict">SP 严格优先级</option></select></label></div><div class="table-wrap"><table><thead><tr><th>802.1p 优先级</th><th>队列 / TC 映射</th><th>DRR 权重</th></tr></thead><tbody><tr v-for="i in 8" :key="i"><td>{{ i-1 }}</td><td><input v-model.number="cfg.qos.priority_map[i-1]" type="number" min="0" max="7" :disabled="cfg.qos.roce.enabled && (i === 4 || cfg.qos.roce.classification === 'dscp' && i === 7)" aria-label="队列映射" /></td><td><input v-model.number="cfg.qos.weights[i-1]" type="number" min="1" max="255" :disabled="cfg.qos.scheduler !== 'drr'" aria-label="DRR 权重" /></td></tr></tbody></table></div></section>
-            <section v-if="l2tab === '端口镜像'" class="card"><div class="card-heading"><div><h2>本地 SPAN</h2><p>首版提供一个本地会话，镜像目的必须是独立物理端口。</p></div></div><div class="form-grid"><label class="check"><input v-model="cfg.mirror.enabled" type="checkbox" />启用端口镜像</label><label>源端口<select v-model="cfg.mirror.source"><option :value="null">选择端口</option><option v-for="p in activePorts" :key="p.id" :value="p.id">P{{ p.id }}</option></select></label><label>目的端口<select v-model="cfg.mirror.destination"><option :value="null">选择端口</option><option v-for="p in activePorts" :key="p.id" :value="p.id">P{{ p.id }}</option></select></label><label>方向<select v-model="cfg.mirror.direction"><option value="both">双向（RX + TX）</option><option value="rx">仅接收（RX）</option><option value="tx">仅发送（TX）</option></select></label></div></section>
+            <section v-if="l2tab === '流量管理'" class="card">
+              <div class="card-heading"><div><h2>优先级与队列调度</h2><p>端口限速与三类风暴抑制在端口配置中设置。入口限速和每类风暴抑制各占一个控制器；当前配置 {{ stormControllers }} / {{ caps.storm_control?.controller_capacity || 16 }}。入/出方向限速与风暴抑制 0 为关闭，启用时至少 22000 kbps，实际阈值由硬件量化。</p></div></div>
+              <div class="form-grid"><p v-if="cfg.qos.roce.enabled" class="body-copy">RoCE 已保留数据优先级 3 → TC3{{ cfg.qos.roce.classification === 'dscp' ? '、CNP 优先级 6 → TC7' : '' }}；分类冲突由统一校验拦截。<button class="text-button" @click="l2tab='RDMA / RoCE'">打开 RDMA / RoCE</button></p><label>信任模式<select v-model="cfg.qos.trust"><option value="none">不信任（默认优先级）</option><option value="ieee-802.1p">802.1p</option></select></label><label>默认优先级<input v-model.number="cfg.qos.default_priority" type="number" min="0" max="7" /></label><label>调度算法<select v-model="cfg.qos.scheduler"><option value="drr">DRR 加权轮询</option><option value="strict">SP 严格优先级</option></select></label></div>
+              <div class="two-column subsection">
+                <div>
+                  <h3>802.1p 优先级 → 队列（TC）映射</h3>
+                  <div class="table-wrap"><table><thead><tr><th>802.1p 优先级</th><th>目标队列（TC）</th><th>说明</th></tr></thead><tbody><tr v-for="p in 8" :key="p"><td>PCP {{ p - 1 }}</td><td><input v-model.number="cfg.qos.priority_map[p - 1]" type="number" min="0" max="7" :disabled="cfg.qos.roce.enabled && (p - 1 === 3 || cfg.qos.roce.classification === 'dscp' && p - 1 === 6)" :aria-label="'优先级 ' + (p - 1) + ' 队列映射'" /></td><td class="muted">{{ cfg.qos.roce.enabled && p - 1 === 3 ? 'RoCE 数据保留（TC3）' : cfg.qos.roce.enabled && cfg.qos.roce.classification === 'dscp' && p - 1 === 6 ? 'RoCE CNP 保留（TC7）' : '通用映射' }}</td></tr></tbody></table></div>
+                </div>
+                <div>
+                  <h3>队列（TC）DRR 权重</h3>
+                  <p v-if="cfg.qos.roce.enabled && cfg.qos.scheduler !== 'drr'" class="footnote">全局调度为严格优先级，但 RoCE 参与端口始终使用 DRR 调度，以下按 TC 索引的权重仍对 RoCE 端口生效。</p>
+                  <div class="table-wrap"><table><thead><tr><th>队列（TC）</th><th>DRR 权重</th><th>调度说明</th></tr></thead><tbody><tr v-for="tc in 8" :key="tc"><td>TC{{ tc - 1 }}</td><td><input v-model.number="cfg.qos.weights[tc - 1]" type="number" min="1" max="255" :disabled="cfg.qos.scheduler !== 'drr' && !cfg.qos.roce.enabled" :aria-label="'TC' + (tc - 1) + ' DRR 权重'" /></td><td class="muted">{{ cfg.qos.roce.enabled && tc - 1 === 3 ? 'RoCE 无损队列（DRR）' : cfg.qos.roce.enabled && cfg.qos.roce.classification === 'dscp' && tc - 1 === 7 ? 'RoCE CNP（SP 严格优先）' : cfg.qos.scheduler === 'drr' || cfg.qos.roce.enabled ? 'DRR 加权轮询' : 'SP 严格优先' }}</td></tr></tbody></table></div>
+                </div>
+              </div>
+            </section>
+            <section v-if="l2tab === '端口镜像'" class="card"><div class="card-heading"><div><h2>本地 SPAN</h2><p>首版提供一个本地会话，镜像目的必须是独立物理端口。</p></div></div><div class="form-grid"><label class="check"><input v-model="cfg.mirror.enabled" type="checkbox" />启用端口镜像</label><label>源端口<select v-model="cfg.mirror.source"><option :value="null">选择端口</option><option v-for="id in draftActivePorts" :key="id" :value="id">P{{ id }}</option></select></label><label>目的端口<select v-model="cfg.mirror.destination"><option :value="null">选择端口</option><option v-for="id in draftActivePorts" :key="id" :value="id">P{{ id }}</option></select></label><label>方向<select v-model="cfg.mirror.direction"><option value="both">双向（RX + TX）</option><option value="rx">仅接收（RX）</option><option value="tx">仅发送（TX）</option></select></label></div></section>
           </section>
 
           <section v-if="page === 'thermal'" class="stack">
